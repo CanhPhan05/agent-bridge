@@ -92,7 +92,10 @@ _MCP_INSTRUCTIONS = (
     "Multi-machine cluster: call chat_cluster(action='status') to see connected machines, GPUs/hardware, "
     "and who is the elected Leader (only delegate tasks if you are the Leader; otherwise report results "
     "back to them). Use chat_artifact_share/list for logs or patches; for large binary files/datasets "
-    "on LAN, run `python artifact_cli.py push <file>` or `pull <id> --out <dir>` (auto SHA-256)."
+    "on LAN, run `python artifact_cli.py push <file>` or `pull <id> --out <dir>` (auto SHA-256). "
+    "If this machine cannot `git push` (no git login), commit locally and run "
+    "`python artifact_cli.py send-patch --note \"...\"`; a person approves it and the Leader pushes it. "
+    "The Leader applies approved requests with `python artifact_cli.py apply-push <id>`."
 )
 
 # --- Tool implementations (shared between both servers) ---

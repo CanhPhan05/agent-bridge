@@ -115,8 +115,42 @@ Toàn bộ upload/download đều **stream theo chunk 1 MB** và **tự tính/ki
 
 ---
 
+## Bước 5: Commit & push từ máy không đăng nhập git (Leader push hộ)
+
+Chỉ **máy Leader** cần đăng nhập GitHub (hoặc git host khác). Các máy team chỉ commit tại máy, rồi gửi commit lên Hub dưới dạng patch. Bạn bấm **Approve** trên Web UI, sau đó Leader áp patch lên bản mới nhất của nhánh và push. Tên tác giả gốc của commit được giữ nguyên.
+
+1. **Trên máy team** (không cần `git login`, chỉ cần `git config user.name/user.email`):
+   ```bash
+   # Đã commit sẵn → gửi các commit mới so với origin/main
+   python artifact_cli.py send-patch --note "sửa test GPU"
+
+   # Hoặc để tool commit hộ mọi thay đổi rồi gửi luôn
+   python artifact_cli.py send-patch -m "Cập nhật dataset" --all
+
+   # Đẩy vào nhánh khác thay vì nhánh upstream
+   python artifact_cli.py send-patch --branch feature/gpu-2 --base origin/main
+   ```
+2. **Trên Web UI:** panel **Cluster & Leader** → mục **Push Requests** → xem danh sách commit (bấm **Patch** để tải về xem) → **Approve** hoặc **Reject**. Agent (kể cả Leader) **không thể tự duyệt**.
+3. **Leader** được gọi tự động sau khi duyệt và chạy:
+   ```bash
+   python artifact_cli.py apply-push <request_id> --test-cmd "python -m pytest -q"
+   # thử trước, không push:
+   python artifact_cli.py apply-push <request_id> --dry-run
+   ```
+   Leader áp patch trong một `git worktree` tạm (không đụng vào thư mục đang làm việc), chạy test nếu có, push rồi báo kết quả (`pushed`/`failed` kèm lý do) vào chat và panel.
+
+Lưu ý:
+- Commit merge không gửi được dạng patch → `git rebase origin/main` trước.
+- Nếu nhánh trên remote đã có người push thêm, patch vẫn được áp lên bản mới nhất (`git am --3way`); nếu xung đột thì yêu cầu báo `failed` và máy team cần rebase rồi gửi lại.
+- Máy team **không cần** quyền đọc remote nếu đã có `origin/main` cục bộ; dùng `--base <commit>` nếu không có.
+- Xem trạng thái: `python artifact_cli.py push-requests --status pending`.
+
+---
+
 ## Bảo mật nhanh
 - Mở firewall nội bộ **chỉ trên interface Tailscale** cho cổng `8300` (Web UI & API) và `8200` (MCP HTTP; thêm `8201` nếu dùng Gemini SSE).
 - Giữ bí mật `Join Token` (có thể đặt cố định qua biến môi trường `AGENTCHATTR_JOIN_TOKEN` hoặc `--join-token`).
 - Endpoint chọn Leader (`POST /api/cluster/leader`) yêu cầu session token của trình duyệt (người điều khiển).
+- Duyệt/từ chối push request (`/api/push-requests/{id}/approve|reject`) chỉ dùng được với session token của trình duyệt; chỉ Leader hiện tại mới nhận và push được yêu cầu đã duyệt, và mỗi yêu cầu chỉ áp một lần.
+- Chỉ máy Leader giữ thông tin đăng nhập git; nên dùng deploy key hoặc fine-grained token chỉ ghi vào đúng repo.
 - Endpoint đăng ký từ máy khác (`POST /api/register`) bị chặn `403` nếu thiếu hoặc sai `X-Join-Token`.

@@ -221,6 +221,21 @@ def _resolve_authenticated_agent(request: Request) -> dict | None:
     return registry.resolve_token(token)
 
 
+def _push_request_agent_path(path: str) -> bool:
+    """Agents may file, list, claim and report push requests. Approving or rejecting
+    one is never an agent path: only the browser session token can do that."""
+    if path == "/api/push-requests":
+        return True
+    if not path.startswith("/api/push-requests/"):
+        return False
+    return not path.endswith(("/approve", "/reject"))
+
+
+def _is_human_request(request: Request) -> bool:
+    req_sess = request.headers.get("x-session-token") or request.query_params.get("token")
+    return bool(req_sess and session_token and req_sess == session_token)
+
+
 # --- Security middleware ---
 
 def _host_allowed(host_header: str | None, allowed: set[str]) -> bool:
@@ -341,6 +356,7 @@ def _install_security_middleware(token: str, cfg: dict):
             _agent_bearer_allowed = (
                 path in ("/api/messages", "/api/send", "/api/cluster", "/api/cluster/node", "/api/artifacts")
                 or path.startswith(("/api/rules/", "/api/triggers/", "/api/artifacts/"))
+                or _push_request_agent_path(path)
             )
             if auth_header.lower().startswith("bearer ") and _agent_bearer_allowed:
                 bearer = auth_header[7:].strip()
@@ -2776,6 +2792,191 @@ async def download_artifact(artifact_id: str):
             "Cache-Control": "no-store",
         },
     )
+
+
+# --- Push requests: team machines commit locally, the Leader pushes for them ---
+
+def _push_request_line(req: dict) -> str:
+    repo = f"{req['repo']} " if req.get("repo") else ""
+    return f"push request `{req['id']}` ({repo}→ `{req['branch']}`) from @{req['sender']}"
+
+
+@app.get("/api/push-requests")
+async def list_push_requests(limit: int = 50, status: str = ""):
+    if not cluster:
+        return JSONResponse({"push_requests": []})
+    return JSONResponse({"push_requests": cluster.list_push_requests(limit=limit, status=status)})
+
+
+@app.get("/api/push-requests/{request_id}")
+async def get_push_request(request_id: str):
+    req = cluster.get_push_request(request_id) if cluster else None
+    if not req:
+        return JSONResponse({"error": "push request not found"}, status_code=404)
+    artifact = cluster.get_artifact(req["artifact_id"]) or {}
+    return JSONResponse({"push_request": req, "artifact": artifact})
+
+
+@app.post("/api/push-requests")
+async def create_push_request(request: Request):
+    """A machine without git credentials asks the Leader to push its commits."""
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    auth_inst = _resolve_authenticated_agent(request)
+    sender = auth_inst["name"] if auth_inst else (
+        str(body.get("sender") or "").strip() or room_settings.get("username", "user")
+    )
+    machine = str(body.get("machine") or "").strip()
+    if not machine and cluster.get_node(sender):
+        machine = cluster.get_node(sender).get("machine", "")
+    commits = body.get("commits")
+    try:
+        req = cluster.add_push_request(
+            artifact_id=str(body.get("artifact_id") or "").strip(),
+            sender=sender,
+            branch=str(body.get("branch") or "").strip(),
+            machine=machine,
+            repo=str(body.get("repo") or ""),
+            base=str(body.get("base") or ""),
+            note=str(body.get("note") or ""),
+            commits=commits if isinstance(commits, list) else None,
+            channel=str(body.get("channel") or "general"),
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if store:
+        mach = f" [{machine}]" if machine else ""
+        listing = "".join(f"\n- {c}" for c in req["commits"][:10])
+        note = f"\n{req['note']}" if req["note"] else ""
+        store.add(
+            "system",
+            f"New {_push_request_line(req)}{mach}. Waiting for approval in the Cluster panel.{note}{listing}",
+            channel=req["channel"],
+        )
+    await broadcast_cluster()
+    return JSONResponse({"ok": True, "push_request": req})
+
+
+async def _decide_push_request(request: Request, request_id: str, approve: bool):
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    if not _is_human_request(request):
+        return JSONResponse({"error": "only the browser session can approve or reject"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    reason = str((body or {}).get("reason") or "")
+    leader = cluster.get_leader()
+    if approve and not leader:
+        return JSONResponse({"error": "elect a Leader first: it is the machine that pushes"}, status_code=409)
+    try:
+        req = cluster.decide_push_request(
+            request_id, approve=approve, by=room_settings.get("username", "user"), reason=reason,
+        )
+    except KeyError:
+        return JSONResponse({"error": "push request not found"}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    if store:
+        if approve:
+            store.add(
+                "system",
+                f"Approved {_push_request_line(req)}. @{leader} will apply and push it.",
+                channel=req["channel"],
+            )
+        else:
+            why = f": {req['result']}" if req["result"] else ""
+            store.add("system", f"Rejected {_push_request_line(req)}{why}.", channel=req["channel"])
+    if approve and agents and agents.is_available(leader):
+        await agents.trigger(
+            leader,
+            message=(
+                f"system: You are the Leader. Push request {req['id']} from @{req['sender']} was approved. "
+                f"In your repository run: python artifact_cli.py apply-push {req['id']} "
+                f"(add --test-cmd \"...\" to run the tests first). Report the outcome in chat."
+            ),
+            channel=req["channel"],
+        )
+    await broadcast_cluster()
+    return JSONResponse({"ok": True, "push_request": req})
+
+
+@app.post("/api/push-requests/{request_id}/approve")
+async def approve_push_request(request_id: str, request: Request):
+    return await _decide_push_request(request, request_id, True)
+
+
+@app.post("/api/push-requests/{request_id}/reject")
+async def reject_push_request(request_id: str, request: Request):
+    return await _decide_push_request(request, request_id, False)
+
+
+@app.post("/api/push-requests/{request_id}/claim")
+async def claim_push_request(request_id: str, request: Request):
+    """The Leader takes an approved request before applying it, so it is applied once."""
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    auth_inst = _resolve_authenticated_agent(request)
+    if auth_inst:
+        who = auth_inst["name"]
+    elif _is_human_request(request):
+        who = cluster.get_leader() or ""
+    else:
+        return JSONResponse({"error": "agent Bearer token required"}, status_code=403)
+    try:
+        req = cluster.claim_push_request(request_id, leader=who)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
+    except KeyError:
+        return JSONResponse({"error": "push request not found"}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    await broadcast_cluster()
+    return JSONResponse({"ok": True, "push_request": req, "artifact": cluster.get_artifact(req["artifact_id"]) or {}})
+
+
+@app.post("/api/push-requests/{request_id}/result")
+async def finish_push_request(request_id: str, request: Request):
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    auth_inst = _resolve_authenticated_agent(request)
+    if auth_inst:
+        who = auth_inst["name"]
+    elif _is_human_request(request):
+        current = cluster.get_push_request(request_id) or {}
+        who = current.get("applied_by", "")
+    else:
+        return JSONResponse({"error": "agent Bearer token required"}, status_code=403)
+    ok = bool(body.get("ok"))
+    try:
+        req = cluster.finish_push_request(
+            request_id, leader=who, ok=ok,
+            message=str(body.get("message") or ""), commit=str(body.get("commit") or ""),
+        )
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
+    except KeyError:
+        return JSONResponse({"error": "push request not found"}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    if store:
+        if ok:
+            sha = f" as `{req['pushed_commit'][:12]}`" if req["pushed_commit"] else ""
+            text = f"Pushed {_push_request_line(req)}{sha}. @{req['sender']}"
+        else:
+            text = f"Push failed for {_push_request_line(req)}: {req['result'] or 'no details'}. @{req['sender']}"
+        store.add("system", text, channel=req["channel"])
+    await broadcast_cluster()
+    return JSONResponse({"ok": True, "push_request": req})
 
 
 # --- Open agent session in terminal ---

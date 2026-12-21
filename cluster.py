@@ -130,6 +130,16 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+
+
+def is_safe_branch(name: str) -> bool:
+    """A plain git branch name: no options, refspecs, ranges or lock suffixes."""
+    if not name or not _BRANCH_RE.match(name):
+        return False
+    return not (".." in name or "//" in name or name.endswith((".lock", "/", ".")) or "@{" in name)
+
+
 class ClusterStore:
     """Tracks multi-machine node metadata, elected leader, join token, and artifacts."""
 
@@ -139,10 +149,12 @@ class ClusterStore:
         self._upload_dir = Path(upload_dir)
         self._cluster_file = self._data_dir / "cluster.json"
         self._artifacts_file = self._data_dir / "artifacts.json"
+        self._push_file = self._data_dir / "push_requests.json"
         self._nodes: dict[str, dict[str, Any]] = {}
         self._leader: str | None = None
         self._join_token: str = ""
         self._artifacts: list[dict[str, Any]] = []
+        self._push_requests: list[dict[str, Any]] = []
         self._on_change_cbs: list = []
         self._load()
 
@@ -181,6 +193,13 @@ class ClusterStore:
                     self._artifacts = data
             except Exception:
                 pass
+        if self._push_file.exists():
+            try:
+                data = json.loads(self._push_file.read_text("utf-8"))
+                if isinstance(data, list):
+                    self._push_requests = [r for r in data if isinstance(r, dict)]
+            except Exception:
+                pass
 
     def _save_cluster(self):
         try:
@@ -205,6 +224,17 @@ class ClusterStore:
             tmp = self._artifacts_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, indent=2), "utf-8")
             tmp.replace(self._artifacts_file)
+        except Exception:
+            pass
+
+    def _save_push_requests(self):
+        try:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                payload = list(self._push_requests)
+            tmp = self._push_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), "utf-8")
+            tmp.replace(self._push_file)
         except Exception:
             pass
 
@@ -427,6 +457,121 @@ class ClusterStore:
                     return dict(a)
         return None
 
+    # --- Push requests (patch relay: workers commit locally, the Leader pushes) ---
+
+    def add_push_request(
+        self,
+        *,
+        artifact_id: str,
+        sender: str,
+        branch: str,
+        machine: str = "",
+        repo: str = "",
+        base: str = "",
+        note: str = "",
+        commits: list[str] | None = None,
+        channel: str = "general",
+    ) -> dict[str, Any]:
+        branch = (branch or "").strip()
+        if not is_safe_branch(branch):
+            raise ValueError(f"invalid branch name: {branch!r}")
+        if not self.get_artifact(artifact_id):
+            raise ValueError(f"unknown artifact: {artifact_id}")
+        clean_commits = [str(c).strip()[:200] for c in (commits or []) if str(c).strip()][:50]
+        record = {
+            "id": uuid.uuid4().hex[:10],
+            "artifact_id": artifact_id,
+            "sender": (sender or "user").strip()[:64],
+            "machine": (machine or "").strip()[:64],
+            "repo": (repo or "").strip()[:80],
+            "branch": branch,
+            "base": (base or "").strip()[:80],
+            "note": (note or "").strip()[:400],
+            "commits": clean_commits,
+            "channel": (channel or "general").strip()[:40] or "general",
+            "status": "pending",
+            "created_at": time.time(),
+            "decided_by": "",
+            "decided_at": 0,
+            "applied_by": "",
+            "result": "",
+            "pushed_commit": "",
+            "finished_at": 0,
+        }
+        with self._lock:
+            self._push_requests.append(record)
+            if len(self._push_requests) > 200:
+                self._push_requests = self._push_requests[-200:]
+        self._save_push_requests()
+        self._notify()
+        return dict(record)
+
+    def get_push_request(self, request_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            for r in self._push_requests:
+                if r.get("id") == request_id:
+                    return dict(r)
+        return None
+
+    def list_push_requests(self, limit: int = 50, status: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            items = [dict(r) for r in self._push_requests]
+        if status:
+            items = [r for r in items if r.get("status") == status]
+        items.reverse()
+        return items[:max(1, min(limit, 200))]
+
+    def _transition(self, request_id: str, allowed_from: tuple[str, ...], **updates) -> dict[str, Any]:
+        """Atomically move a push request between states. Raises ValueError on a bad move."""
+        with self._lock:
+            for r in self._push_requests:
+                if r.get("id") == request_id:
+                    if r.get("status") not in allowed_from:
+                        raise ValueError(
+                            f"push request {request_id} is {r.get('status')}, expected {' or '.join(allowed_from)}"
+                        )
+                    r.update(updates)
+                    result = dict(r)
+                    break
+            else:
+                raise KeyError(request_id)
+        self._save_push_requests()
+        self._notify()
+        return result
+
+    def decide_push_request(self, request_id: str, *, approve: bool, by: str, reason: str = "") -> dict[str, Any]:
+        return self._transition(
+            request_id,
+            ("pending",),
+            status="approved" if approve else "rejected",
+            decided_by=(by or "user").strip()[:64],
+            decided_at=time.time(),
+            result="" if approve else (reason or "").strip()[:400],
+        )
+
+    def claim_push_request(self, request_id: str, *, leader: str) -> dict[str, Any]:
+        """Only the current Leader may take an approved request; it can be taken once."""
+        if not leader or leader != self.get_leader():
+            raise PermissionError("only the current Leader can apply push requests")
+        return self._transition(request_id, ("approved",), status="applying", applied_by=leader)
+
+    def finish_push_request(
+        self, request_id: str, *, leader: str, ok: bool, message: str = "", commit: str = ""
+    ) -> dict[str, Any]:
+        current = self.get_push_request(request_id)
+        if not current:
+            raise KeyError(request_id)
+        if current.get("applied_by") != leader:
+            raise PermissionError("only the agent that claimed this request can report its result")
+        return self._transition(
+            request_id,
+            ("applying",),
+            status="pushed" if ok else "failed",
+            result=(message or "").strip()[:1000],
+            pushed_commit=(commit or "").strip()[:64],
+            finished_at=time.time(),
+        )
+
     def snapshot(
         self,
         *,
@@ -442,6 +587,7 @@ class ClusterStore:
             leader = self._leader
             nodes_copy = {k: dict(v) for k, v in self._nodes.items()}
             artifacts = [dict(a) for a in reversed(self._artifacts[-30:])]
+            push_requests = [dict(r) for r in reversed(self._push_requests[-30:])]
             join_token = self._join_token
 
         all_instances = registry.get_all() if registry else {}
@@ -478,6 +624,7 @@ class ClusterStore:
             "leader": leader,
             "nodes": nodes_list,
             "artifacts": artifacts,
+            "push_requests": push_requests,
             "lan_urls": [f"http://{ip}:{server_port}" for ip in ips],
             "local_url": f"http://127.0.0.1:{server_port}",
         }

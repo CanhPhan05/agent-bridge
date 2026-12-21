@@ -280,6 +280,74 @@
                 }).join('');
             }
         }
+        renderPushRequests();
+    }
+
+    async function decidePush(id, approve) {
+        let reason = '';
+        if (!approve) {
+            reason = window.prompt('Reason for rejecting (optional):', '');
+            if (reason === null) return;
+        }
+        try {
+            const resp = await fetch(`/api/push-requests/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Session-Token': _token() },
+                body: JSON.stringify({ reason }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) {
+                _toast(data.error || 'Failed');
+                return;
+            }
+            _toast(approve ? 'Approved: the Leader will push it' : 'Rejected');
+        } catch (err) {
+            _toast('Network error');
+        }
+    }
+
+    const PUSH_STATUS = {
+        pending: 'waiting for approval',
+        approved: 'approved, waiting for the Leader',
+        applying: 'Leader is applying',
+        pushed: 'pushed',
+        failed: 'failed',
+        rejected: 'rejected',
+    };
+
+    function renderPushRequests() {
+        const el = document.getElementById('cluster-push-list');
+        if (!el) return;
+        const reqs = clusterState.push_requests || [];
+        if (!reqs.length) {
+            el.innerHTML = `<div class="cluster-empty">No push requests. On a machine without git login: <code>python artifact_cli.py send-patch --note "..."</code></div>`;
+            return;
+        }
+        el.innerHTML = reqs.slice(0, 12).map(r => {
+            const list = r.commits || [];
+            const commits = list.slice(0, 5).map(c => `<br>• ${_esc(c)}`).join('');
+            const more = list.length > 5 ? `<br>… +${list.length - 5} more` : '';
+            const meta = [`@${r.sender}`, r.machine || '', r.repo || '', `→ ${r.branch}`].filter(Boolean).join(' · ');
+            const status = PUSH_STATUS[r.status] || r.status;
+            const actions = r.status === 'pending'
+                ? `<span style="display:flex;gap:4px;">
+                       <button class="cluster-btn primary" type="button" onclick="window.clusterUI.decidePush('${_esc(r.id)}', true)">Approve</button>
+                       <button class="cluster-btn" type="button" onclick="window.clusterUI.decidePush('${_esc(r.id)}', false)">Reject</button>
+                       <button class="cluster-btn" type="button" onclick="window.clusterUI.download('${_esc(r.artifact_id)}', 'request-${_esc(r.id)}.patch')">Patch</button>
+                   </span>`
+                : `<small>${_esc(status)}</small>`;
+            const sha = r.pushed_commit ? ` · ${_esc(r.pushed_commit.slice(0, 10))}` : '';
+            const result = r.result ? `<br>${_esc(r.result)}` : '';
+            return `
+                <div class="cluster-artifact">
+                    <div class="cluster-artifact-top">
+                        <span class="cluster-artifact-name" title="${_esc(r.id)}">#${_esc(r.id)}</span>
+                        ${actions}
+                    </div>
+                    <div class="cluster-artifact-meta">${_esc(meta)}${sha}${r.note ? `<br>${_esc(r.note)}` : ''}${commits}${more}${result}</div>
+                </div>
+            `;
+        }).join('');
     }
 
     function toggleClusterPanel() {
@@ -304,6 +372,7 @@
         copy: copyText,
         upload: uploadClusterArtifact,
         download: downloadArtifact,
+        decidePush,
     };
 
     if (window.Hub) {

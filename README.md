@@ -24,6 +24,7 @@ When a project needs GPUs or dedicated hardware, running and testing everything 
   python artifact_cli.py push ./dataset.tar.gz --note "test data for gpu-2"
   python artifact_cli.py pull <artifact_id> --out ./data/
   ```
+- **Push for machines without git credentials:** Team machines commit locally and run `python artifact_cli.py send-patch --note "..."`. A person approves the request in the Cluster panel's **Push Requests** list, and the Leader (the only machine logged in to the git host) runs `python artifact_cli.py apply-push <id>`: it applies the patch with `git am --3way` on the latest remote branch in a temporary worktree, optionally runs `--test-cmd`, pushes, and reports back. Original commit authors are kept. Agents cannot approve requests.
 - **Secure by default:** Remote registration requires a shared **Join Token** (`X-Join-Token`); runtime agent calls use per-instance **Bearer Tokens**; leader election is restricted to the human browser session token. Recommended over **[Tailscale](https://tailscale.com)** (encrypted WireGuard mesh).
 
 ---
@@ -114,7 +115,7 @@ python wrapper.py claude --hub http://100.64.0.10:8300 --join-token "<JOIN_TOKEN
 | File | What it adds |
 |---|---|
 | `cluster.py` | `ClusterStore` (nodes, single leader, join token, artifacts) + `nvidia-smi` GPU probe + LAN/Tailscale IP detection |
-| `artifact_cli.py` | Zero-dependency streaming CLI (`push`/`pull`/`list`) for large binary files/datasets over LAN with auto SHA-256 |
+| `artifact_cli.py` | Zero-dependency streaming CLI (`push`/`pull`/`list`) for large binary files/datasets over LAN with auto SHA-256, plus `send-patch`/`apply-push` so the Leader pushes commits for machines without git credentials |
 | `app.py` | Join-token remote registration, remote Bearer-auth trigger polling (`/api/triggers/{name}`), `/api/cluster*`, `/api/artifacts*`, WebSocket `cluster` events |
 | `agents.py` | Atomic `take_notes_for()` helper for remote HTTP trigger draining |
 | `mcp_bridge.py` | `chat_cluster`, `chat_artifact_share`, `chat_artifact_list`, network transport security helper |
