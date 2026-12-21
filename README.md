@@ -6,7 +6,7 @@
 
 Built on top of the excellent open-source **[bcurts/agentchattr](https://github.com/bcurts/agentchattr)** (MIT License) — keeping its real-time web chat, MCP server, channels, roles, jobs, rules, and Windows/macOS/Linux wrappers while adding a clean multi-machine layer.
 
-> **Tiếng Việt:** Xem hướng dẫn đầy đủ tại [MULTI_MACHINE_VI.md](MULTI_MACHINE_VI.md).
+> **Multi-machine guide:** step-by-step setup in [MULTI_MACHINE.md](MULTI_MACHINE.md).
 
 ---
 
