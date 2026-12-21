@@ -91,8 +91,8 @@ _MCP_INSTRUCTIONS = (
     "with context.\n\n"
     "Multi-machine cluster: call chat_cluster(action='status') to see connected machines, GPUs/hardware, "
     "and who is the elected Leader (only delegate tasks if you are the Leader; otherwise report results "
-    "back to them). Use chat_artifact_share to share test logs, patches, or small result files across "
-    "machines with SHA-256 checksums, and chat_artifact_list to browse shared artifacts."
+    "back to them). Use chat_artifact_share/list for logs or patches; for large binary files/datasets "
+    "on LAN, run `python artifact_cli.py push <file>` or `pull <id> --out <dir>` (auto SHA-256)."
 )
 
 # --- Tool implementations (shared between both servers) ---
@@ -1011,8 +1011,8 @@ def chat_artifact_share(
     clean_name = safe_filename(name)
     node = _app.cluster.get_node(sender) or {}
     machine = node.get("machine", "")
-    max_mb = (config or {}).get("attachments", {}).get("max_size_mb", 25)
-    max_bytes = int(max_mb * 1024 * 1024)
+    max_mb = _app._artifact_max_mb(config or {})
+    max_bytes = int(max_mb * 1024 * 1024) if max_mb > 0 else 0
 
     if external_ref.strip() and not content and not path:
         record = _app.cluster.add_artifact(
@@ -1033,7 +1033,7 @@ def chat_artifact_share(
     dest = upload_dir / stored
     if content:
         data = content.encode("utf-8")
-        if len(data) > max_bytes:
+        if max_bytes and len(data) > max_bytes:
             return f"Error: artifact too large (max {max_mb} MB)."
         dest.write_bytes(data)
         size = len(data)
@@ -1042,8 +1042,8 @@ def chat_artifact_share(
         if not src.is_file():
             return f"Error: file not found on hub: {path}"
         size = src.stat().st_size
-        if size > max_bytes:
-            return f"Error: artifact too large (max {max_mb} MB). Use external_ref for large weights/datasets."
+        if max_bytes and size > max_bytes:
+            return f"Error: artifact too large (max {max_mb} MB). Use external_ref for huge weights/datasets."
         import shutil
         shutil.copy2(str(src), str(dest))
     else:

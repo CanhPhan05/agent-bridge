@@ -1117,11 +1117,25 @@ async def broadcast_agents():
     ws_clients.difference_update(dead)
 
 
+def _artifact_max_mb(cfg: dict | None = None) -> int:
+    """Return max artifact size in MB (0 = unlimited). Uses lan_max_size_mb in hub/LAN mode."""
+    target = cfg if cfg is not None else config
+    file_cfg = target.get("attachments", {})
+    if _cluster_allows_remote(target):
+        raw = file_cfg.get("lan_max_size_mb", 4096)
+    else:
+        raw = file_cfg.get("max_size_mb", 25)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 4096 if _cluster_allows_remote(target) else 25
+
+
 def _cluster_snapshot(*, include_join_token: bool = False) -> dict:
     if not cluster:
-        return {"leader": None, "nodes": [], "artifacts": [], "lan_urls": [], "local_url": ""}
+        return {"leader": None, "nodes": [], "artifacts": [], "lan_urls": [], "local_url": "", "max_artifact_mb": _artifact_max_mb()}
     import mcp_bridge
-    return cluster.snapshot(
+    snap = cluster.snapshot(
         registry=registry,
         online_checker=mcp_bridge.is_online,
         active_checker=mcp_bridge.is_active,
@@ -1129,6 +1143,9 @@ def _cluster_snapshot(*, include_join_token: bool = False) -> dict:
         include_join_token=include_join_token,
         server_port=config.get("server", {}).get("port", 8300),
     )
+    snap["max_artifact_mb"] = _artifact_max_mb()
+    snap["lan_mode"] = _cluster_allows_remote()
+    return snap
 
 
 async def broadcast_cluster():
@@ -2684,18 +2701,21 @@ async def upload_artifact(
         machine = cluster.get_node(resolved_sender).get("machine", "")
 
     name = safe_filename(display_name or file.filename or "artifact")
-    file_cfg = config.get("attachments", {})
-    max_mb = file_cfg.get("max_size_mb", 25)
-    max_bytes = int(max_mb * 1024 * 1024)
+    max_mb = _artifact_max_mb()
+    max_bytes = int(max_mb * 1024 * 1024) if max_mb > 0 else 0
     stored = storage_name(name)
     filepath = upload_dir / stored
+    import hashlib
+    hasher = hashlib.sha256()
     size = 0
+    chunk_size = 1024 * 1024  # 1 MB chunks for fast LAN streaming
     try:
         with filepath.open("xb") as dest:
-            while chunk := await file.read(64 * 1024):
+            while chunk := await file.read(chunk_size):
                 size += len(chunk)
-                if size > max_bytes:
+                if max_bytes and size > max_bytes:
                     raise ValueError(f"artifact too large (max {max_mb} MB)")
+                hasher.update(chunk)
                 dest.write(chunk)
     except ValueError as exc:
         filepath.unlink(missing_ok=True)
@@ -2704,7 +2724,7 @@ async def upload_artifact(
         filepath.unlink(missing_ok=True)
         raise
 
-    digest = sha256_file(filepath)
+    digest = hasher.hexdigest()
     record = cluster.add_artifact(
         name=name,
         filename=stored,
@@ -2719,9 +2739,10 @@ async def upload_artifact(
         short_hash = digest[:12]
         mach_label = f" [{machine}]" if machine else ""
         note_label = f" — {note.strip()}" if note.strip() else ""
+        pull_hint = f"\nDownload: `python artifact_cli.py pull {record['id']} --out ./`"
         store.add(
             resolved_sender,
-            f"Shared artifact **{name}**{mach_label} (`sha256:{short_hash}`, {size} bytes){note_label}",
+            f"Shared artifact **{name}**{mach_label} (id: `{record['id']}`, `sha256:{short_hash}`, {size} bytes){note_label}{pull_hint}",
             channel=channel or "general",
             attachments=[{
                 "name": name,

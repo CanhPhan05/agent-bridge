@@ -220,6 +220,78 @@ class ClusterAPITests(unittest.TestCase):
         self.assertEqual(dl.content, b"fps=142.5\n")
         self.assertEqual(dl.headers["x-artifact-sha256"], art["sha256"])
 
+    def test_lan_large_file_limit_and_unlimited(self):
+        import app as app_mod
+
+        # LAN/hub mode uses lan_max_size_mb (default 4096 MB)
+        self.assertEqual(app_mod._artifact_max_mb(self.cfg), 4096)
+
+        # Explicitly set unlimited (0)
+        cfg_unlim = {
+            **self.cfg,
+            "attachments": {"max_size_mb": 25, "lan_max_size_mb": 0},
+        }
+        self.assertEqual(app_mod._artifact_max_mb(cfg_unlim), 0)
+
+        # Single-machine localhost mode stays at max_size_mb (25 MB)
+        cfg_local = {
+            **self.cfg,
+            "cluster": {"enabled": False, "allow_remote_register": False},
+            "attachments": {"max_size_mb": 25, "lan_max_size_mb": 4096},
+        }
+        self.assertEqual(app_mod._artifact_max_mb(cfg_local), 25)
+
+    def test_streaming_artifact_cli_push_and_pull(self):
+        """Verify artifact_cli.py streams binary payloads and verifies SHA-256 end-to-end."""
+        import threading
+        import uvicorn
+        import artifact_cli
+
+        reg = self.client.post(
+            "/api/register",
+            json={"base": "claude", "machine": "rig-src"},
+            headers={"X-Join-Token": "secret-join-123"},
+        ).json()
+        tok = reg["token"]
+
+        # Run a quick real HTTP server on an ephemeral loopback port
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        import app as app_mod
+        cfg_server = uvicorn.Config(app_mod.app, host="127.0.0.1", port=port, log_level="error")
+        server = uvicorn.Server(cfg_server)
+        t = threading.Thread(target=server.run, daemon=True)
+        t.start()
+        try:
+            import time
+            for _ in range(50):
+                if server.started:
+                    break
+                time.sleep(0.05)
+
+            payload = b"\x00\x01\x02GPU-TEST" * 200_000  # ~2 MB binary payload
+            src_file = self.data_dir / "sample_weights.bin"
+            src_file.write_bytes(payload)
+
+            hub_url = f"http://127.0.0.1:{port}"
+            res = artifact_cli.push_file(
+                hub_url, src_file, token=tok, note="binary stream test", quiet=True
+            )
+            art = res["artifact"]
+            self.assertEqual(art["size"], len(payload))
+
+            dest_dir = self.data_dir / "downloaded"
+            dest_dir.mkdir(exist_ok=True)
+            pulled = artifact_cli.pull_artifact(hub_url, art["id"], dest_dir, token=tok, quiet=True)
+            self.assertTrue(pulled["verified"])
+            self.assertEqual(Path(pulled["path"]).read_bytes(), payload)
+        finally:
+            server.should_exit = True
+            t.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

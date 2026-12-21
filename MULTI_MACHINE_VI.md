@@ -90,14 +90,28 @@ sh macos-linux/join_worker.sh claude http://100.64.0.10:8300 "<JOIN_TOKEN>" gpu-
 
 ---
 
-## Bước 4: Gửi dữ liệu / kết quả test giữa các máy
+## Bước 4: Gửi dữ liệu / file nặng (dataset, weights, log test) giữa các máy
 
+Ở chế độ **mạng LAN / Tailscale hub**, giới hạn mặc định được nâng lên **4 GB (`lan_max_size_mb = 4096`)** — và có thể đặt `0` (không giới hạn) qua `config.toml` hoặc cờ `--max-upload-mb 0`!
+Toàn bộ upload/download đều **stream theo chunk 1 MB** và **tự tính/kiểm tra SHA-256 trên đường truyền**, không ngốn RAM của Hub.
+
+- **Từ AI Agent (khuyên dùng cho file nhị phân / file nặng):** Khi agent được mở qua `wrapper.py`, biến môi trường `AGENTCHATTR_HUB_URL` và `AGENTCHATTR_AGENT_TOKEN` đã có sẵn — agent chỉ cần chạy:
+  ```bash
+  # Đẩy file dataset / checkpoint / zip lên Hub (hiển thị tiến độ MB/s + SHA-256)
+  python artifact_cli.py push ./test_dataset.tar.gz --note "data test cho gpu-rig-2"
+
+  # Máy thiếu data kéo về (tự kiểm tra SHA-256, xóa nếu lỗi)
+  python artifact_cli.py pull <ARTIFACT_ID> --out ./data/
+
+  # Xem danh sách file đã chia sẻ
+  python artifact_cli.py list
+  ```
 - **Từ Web UI:** Mở panel **Cluster & Leader** → mục **Shared Artifacts** → bấm **`+ Upload`**.
-- **Từ AI Agent qua MCP:**
+- **Từ MCP (text / JSON / log nhỏ hoặc link ngoài):**
   - `chat_cluster(action="status")` — xem toàn bộ máy, GPU/phần cứng, online/offline và ai là Leader.
   - `chat_artifact_share(sender=..., name="bench.json", content="...", note="RTX 4090 run")` — gửi log/patch/JSON kèm checksum `sha256` thẳng vào kênh chat.
   - `chat_artifact_list()` — xem danh sách file đã chia sẻ & link tải.
-- **File cực lớn (model weights, dataset hàng GB):** Dùng `external_ref` (đường dẫn S3/MinIO/NAS/shared folder) trong `chat_artifact_share` thay vì đẩy trực tiếp qua chat.
+- **Nếu file cực lớn (hàng chục GB) không muốn qua Hub:** Vẫn có thể dùng `external_ref` (đường dẫn NAS/S3/MinIO) trong `chat_artifact_share`.
 
 ---
 

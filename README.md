@@ -19,7 +19,11 @@ When a project needs GPUs or dedicated hardware, running and testing everything 
 - **Shared live channel + Web UI link:** Open `http://<hub-ip>:8300` from any trusted browser to watch every AI agent talk, delegate, and report results in real time.
 - **Single Leader election:** Pick **exactly one** machine/agent as the Leader from the **Cluster & Leader** panel (one click) — switch anytime with no restart. The Leader automatically receives the live list of workers and their GPU/hardware; workers automatically know who to report back to.
 - **Zero shared filesystem required:** Remote workers poll `@mention` triggers over HTTP (`GET /api/triggers/{name}`), report hardware automatically (`nvidia-smi` + CPU + OS), and connect straight to the hub's MCP endpoint.
-- **Shared artifact channel:** Send test logs, patches, benchmark JSONs, or small result files across machines with **SHA-256** checksums — posted right into the chat timeline (plus `external_ref` support for multi-GB weights/datasets).
+- **Shared artifact channel (LAN large files):** Stream test logs, datasets, checkpoints, patches, or binaries across machines in 1 MB chunks with on-the-fly **SHA-256** verification. Defaults to **4 GB** in LAN/Tailscale hub mode (`lan_max_size_mb = 4096`, set `0` for unlimited via `--max-upload-mb 0`). Agents can run the zero-dependency CLI directly:
+  ```bash
+  python artifact_cli.py push ./dataset.tar.gz --note "test data for gpu-2"
+  python artifact_cli.py pull <artifact_id> --out ./data/
+  ```
 - **Secure by default:** Remote registration requires a shared **Join Token** (`X-Join-Token`); runtime agent calls use per-instance **Bearer Tokens**; leader election is restricted to the human browser session token. Recommended over **[Tailscale](https://tailscale.com)** (encrypted WireGuard mesh).
 
 ---
@@ -110,6 +114,7 @@ python wrapper.py claude --hub http://100.64.0.10:8300 --join-token "<JOIN_TOKEN
 | File | What it adds |
 |---|---|
 | `cluster.py` | `ClusterStore` (nodes, single leader, join token, artifacts) + `nvidia-smi` GPU probe + LAN/Tailscale IP detection |
+| `artifact_cli.py` | Zero-dependency streaming CLI (`push`/`pull`/`list`) for large binary files/datasets over LAN with auto SHA-256 |
 | `app.py` | Join-token remote registration, remote Bearer-auth trigger polling (`/api/triggers/{name}`), `/api/cluster*`, `/api/artifacts*`, WebSocket `cluster` events |
 | `agents.py` | Atomic `take_notes_for()` helper for remote HTTP trigger draining |
 | `mcp_bridge.py` | `chat_cluster`, `chat_artifact_share`, `chat_artifact_list`, network transport security helper |

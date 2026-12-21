@@ -121,6 +121,9 @@ max_size_mb = 10
 [attachments]
 # Non-image files share images.upload_dir; agents must be able to read that folder.
 max_size_mb = 25
+# Max artifact upload size (MB) when running in multi-machine LAN/Tailscale hub mode.
+# Files are streamed to disk in 1 MB chunks with on-the-fly SHA-256 (0 = unlimited).
+lan_max_size_mb = 4096
 # Accept any file type, including files without an extension. To restrict types,
 # replace ["*"] with a list such as [".pdf", ".txt", ".py", ".wav"].
 allowed_extensions = ["*"]

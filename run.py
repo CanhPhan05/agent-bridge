@@ -30,6 +30,7 @@ def _parse_args():
     parser.add_argument("--mcp-http-port", default=None, help="Override mcp.http_port (int)")
     parser.add_argument("--mcp-sse-port",  default=None, help="Override mcp.sse_port (int)")
     parser.add_argument("--upload-dir",    default=None, help="Override images.upload_dir (path)")
+    parser.add_argument("--max-upload-mb", default=None, help="Override attachments.lan_max_size_mb (int, 0 = unlimited)")
     parser.add_argument("--join-token",    default=None, help="Shared secret for remote worker registration")
     parser.add_argument("--allow-network", action="store_true",
                         help="Allow binding to non-localhost hosts (enables multi-machine cluster mode).")

@@ -894,6 +894,12 @@ def main():
 
     strip_vars = {"CLAUDECODE"} | set(agent_cfg.get("strip_env", []))
     env = {k: v for k, v in os.environ.items() if k not in strip_vars}
+    # Expose hub/identity env vars so agents can run `python artifact_cli.py push/pull`
+    # to stream large datasets/checkpoints/logs over LAN with automatic SHA-256 verification.
+    env["AGENTCHATTR_HUB_URL"] = hub_url
+    env["AGENTCHATTR_AGENT_TOKEN"] = assigned_token
+    env["AGENTCHATTR_AGENT_NAME"] = assigned_name
+    env["AGENTCHATTR_MACHINE"] = node_meta["machine"]
 
     resolved = shutil.which(command)
     if not resolved:

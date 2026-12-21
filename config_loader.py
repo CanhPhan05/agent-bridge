@@ -33,8 +33,9 @@ _ENV_OVERRIDES = [
     ("AGENTCHATTR_PORT",          "server",  "port",                  True),
     ("AGENTCHATTR_MCP_HTTP_PORT", "mcp",     "http_port",             True),
     ("AGENTCHATTR_MCP_SSE_PORT",  "mcp",     "sse_port",              True),
-    ("AGENTCHATTR_UPLOAD_DIR",    "images",  "upload_dir",            False),
-    ("AGENTCHATTR_JOIN_TOKEN",    "cluster", "join_token",            False),
+    ("AGENTCHATTR_UPLOAD_DIR",    "images",      "upload_dir",      False),
+    ("AGENTCHATTR_MAX_UPLOAD_MB", "attachments", "lan_max_size_mb", True),
+    ("AGENTCHATTR_JOIN_TOKEN",    "cluster",     "join_token",      False),
 ]
 
 # Mapping: CLI flag → env var (for apply_cli_overrides)
@@ -45,6 +46,7 @@ CLI_OVERRIDE_FLAGS = [
     ("--mcp-http-port", "AGENTCHATTR_MCP_HTTP_PORT"),
     ("--mcp-sse-port",  "AGENTCHATTR_MCP_SSE_PORT"),
     ("--upload-dir",    "AGENTCHATTR_UPLOAD_DIR"),
+    ("--max-upload-mb", "AGENTCHATTR_MAX_UPLOAD_MB"),
     ("--join-token",    "AGENTCHATTR_JOIN_TOKEN"),
 ]
 

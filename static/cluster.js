@@ -245,6 +245,13 @@
         }
 
         // Shared artifacts
+        const artLimitEl = document.getElementById('cluster-artifact-limit');
+        if (artLimitEl) {
+            const mb = Number(clusterState.max_artifact_mb);
+            if (mb === 0) artLimitEl.textContent = 'unlimited (LAN)';
+            else if (mb >= 1024) artLimitEl.textContent = `max ${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB${clusterState.lan_mode ? ' (LAN)' : ''}`;
+            else if (mb > 0) artLimitEl.textContent = `max ${mb} MB`;
+        }
         const artEl = document.getElementById('cluster-artifacts-list');
         if (artEl) {
             if (!artifacts.length) {
