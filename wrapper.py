@@ -583,19 +583,22 @@ def _fetch_cluster_leader_hint(hub_url: str, agent_name: str, token: str) -> str
         with urllib.request.urlopen(req, timeout=3) as resp:
             snap = json.loads(resp.read())
         leader = snap.get("leader")
+        live = [n for n in snap.get("nodes", []) if n.get("registered") and n.get("online")]
+        if leader and not any(n["name"] == leader for n in live):
+            return "Leader disconnected. Keep the bridge running and wait for reconnection."
         if not leader:
             return ""
         if agent_name == leader:
             workers = [
                 f"@{n['name']} [{n.get('machine') or 'local'}: {n.get('gpu') or n.get('hardware') or 'hw?'}]"
-                for n in snap.get("nodes", []) if n.get("name") != leader
+                for n in live if n.get("name") != leader
             ]
             wstr = ", ".join(workers) if workers else "none yet"
             return (f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
-                    f"Delegate work via @mentions and collect results. Workers: {wstr}.")
+                    f"Keep the bridge running. Delegate independent work via @mentions, check ACKs and results, and queue the next task. Workers: {wstr}.")
         linfo = next((n for n in snap.get("nodes", []) if n.get("name") == leader), {})
         return (f"CLUSTER WORKER: @{leader} ({linfo.get('machine') or 'hub'}) is the elected LEADER. "
-                f"Run tasks for your machine/hardware and report results back to @{leader}.")
+                f"Keep the bridge running. ACK tasks, report blockers and verified results to @{leader}, then request more work.")
     except Exception:
         return ""
 

@@ -136,10 +136,10 @@
     }
 
     function renderCluster() {
-        const nodes = clusterState.nodes || [];
+        const nodes = (clusterState.nodes || []).filter(n => n.registered && n.online);
         const artifacts = clusterState.artifacts || [];
-        const leader = clusterState.leader || null;
-        const onlineCount = nodes.filter(n => n.online).length;
+        const leader = nodes.some(n => n.name === clusterState.leader) ? clusterState.leader : null;
+        const onlineCount = nodes.length;
 
         // Header button badge & leader indicator
         const toggleBtn = document.getElementById('cluster-toggle');
@@ -147,16 +147,16 @@
         if (toggleBtn) {
             toggleBtn.classList.toggle('has-leader', !!leader);
             toggleBtn.title = leader
-                ? `Cluster (${onlineCount}/${nodes.length} online) — Leader: @${leader}`
-                : `Cluster (${onlineCount}/${nodes.length} online) — No leader selected`;
+                ? `Cluster (${onlineCount} online) — Leader: @${leader}`
+                : `Cluster (${onlineCount} online) — No leader selected`;
         }
         if (badge) {
-            badge.textContent = String(onlineCount || nodes.length);
+            badge.textContent = String(onlineCount);
             badge.classList.toggle('hidden', nodes.length === 0);
         }
 
         const countEl = document.getElementById('cluster-count');
-        if (countEl) countEl.textContent = `${onlineCount}/${nodes.length} online`;
+        if (countEl) countEl.textContent = `${onlineCount} online`;
 
         // Leader banner
         const leaderBox = document.getElementById('cluster-leader-box');

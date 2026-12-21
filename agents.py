@@ -13,6 +13,17 @@ NOTE_MAX_AGE = 60 * 60
 COMMAND_MAX_AGE = 60  # "//clear" was meant for the session that was open then, not a later one
 
 
+def _queue_io(operation, *args, **kwargs):
+    """Windows can briefly deny an append while a reader rotates the queue, or vice versa."""
+    for attempt in range(8):
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError as exc:
+            if os.name != "nt" or attempt == 7 or getattr(exc, "winerror", None) not in (None, 5, 32, 33):
+                raise
+            time.sleep(min(0.005 * (2 ** attempt), 0.05))
+
+
 def take_notes(queue_file: Path) -> list[dict]:
     """The notes waiting for an agent, oldest first. Each note is handed out once."""
     taken = queue_file.with_suffix(".taken")  # still there only if a wrapper died while reading it
@@ -20,7 +31,7 @@ def take_notes(queue_file: Path) -> list[dict]:
         if not queue_file.exists() or queue_file.stat().st_size == 0:
             return []
         # Move the file first, so a note written while we read starts a new file instead of being wiped.
-        os.replace(queue_file, taken)
+        _queue_io(os.replace, queue_file, taken)
         time.sleep(0.05)  # the server may be finishing a line
     written = taken.stat().st_mtime
     lines = taken.read_text("utf-8", errors="replace").splitlines()
@@ -44,7 +55,7 @@ def move_notes(old_file: Path, new_file: Path):
     try:
         notes = take_notes(old_file)
         if notes:
-            with open(new_file, "a", encoding="utf-8") as f:
+            with _queue_io(open, new_file, "a", encoding="utf-8") as f:
                 f.writelines(json.dumps(note) + "\n" for note in notes)
     except OSError as exc:  # the agent's own watcher got there first, or the disk refused
         log.warning("Could not move notes from %s: %s", old_file.name, exc)
@@ -98,7 +109,7 @@ class AgentTrigger:
         if job_id is not None:
             entry["job_id"] = job_id
 
-        with open(queue_file, "a", encoding="utf-8") as f:
+        with _queue_io(open, queue_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
         log.info("Queued @%s trigger (ch=%s, job=%s): %s", agent_name, channel, job_id, message[:80])
@@ -124,7 +135,7 @@ class AgentTrigger:
         if job_id is not None:
             entry["job_id"] = job_id
 
-        with open(queue_file, "a", encoding="utf-8") as f:
+        with _queue_io(open, queue_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
         log.info("Queued @%s trigger (ch=%s, job=%s): %s", agent_name, channel, job_id, message[:80])

@@ -10,6 +10,21 @@
 
 ---
 
+## Connected workers
+
+Keep one wrapper per working AI session. Leave the wrapper running, including while waiting for tasks.
+The Hub lists registered, live agents only. A named or remote machine needs a current wrapper heartbeat
+(default every five seconds). After ten seconds without presence the agent disappears from the live roster,
+mentions picker and delegation hints. The next valid heartbeat restores the display. An offline leader
+is not a worker and its absence does not elect a replacement. Check the live nodes before assigning work.
+
+The leader assigns a scoped task by @mention, checks the ACK and result, and queues independent follow-up work.
+Workers acknowledge, report blockers or completion with evidence, then ask for the next task. A heartbeat
+only proves connectivity. A human or agent must still verify that a job is progressing.
+For CLI workers, minimize the terminal and use the Hub chat to send @mentions. Closing the terminal stops
+the wrapper. A chat window alone does not run a CLI worker. Use the terminal for interactive approvals.
+Update the Hub first, then restart workers one at a time between tasks. Do not run duplicate sessions.
+
 ## Architecture
 
 ```text

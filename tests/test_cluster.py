@@ -224,6 +224,43 @@ class ClusterAPITests(unittest.TestCase):
         self.assertEqual(body["name"], "claude")
         self.assertTrue(body["token"])
 
+    def test_leader_follows_survivor_on_timeout(self):
+        import app
+        first = self._register("codex", "desk")
+        self.cluster.set_leader("codex")
+        self._register("codex", "other")
+        self.assertEqual(self.cluster.get_leader(), "codex-1")
+        app._sync_timeout_rename(self.registry.deregister("codex-2", reclaimable=True))
+        self.assertEqual(self.cluster.get_leader(), "codex")
+        auth = {"Authorization": "Bearer " + first}
+        self.client.post("/api/heartbeat/codex", headers=auth)
+        data = self.client.get("/api/cluster", headers=auth).json()
+        self.assertEqual([(n["machine"], n["is_leader"]) for n in data["nodes"]], [("desk", True)])
+
+    def test_only_connected_workers_in_cluster_and_assignment_hints(self):
+        import time
+        import mcp_bridge
+        leader = self._register("codex", "desk")
+        worker = self._register("claude", "gpu")
+        self.cluster.set_leader("codex")
+        self.cluster.register_node("orphan", machine="old")
+        auth = {"Authorization": "Bearer " + leader}
+        def roster():
+            return [n["name"] for n in self.client.get("/api/cluster", headers=auth).json()["nodes"]]
+        def hint():
+            return self.client.get("/api/triggers/codex", headers=auth).json()["leader_hint"]
+        self.assertEqual(roster(), ["codex", "claude"])
+        self.assertIn("@claude", hint())
+        self.assertNotIn("orphan", hint())
+        with self.cluster._lock:
+            self.cluster._nodes["claude"]["last_seen"] = time.time() - 60
+        self.assertEqual(roster(), ["codex"])
+        self.assertNotIn("@claude", hint())
+        self.client.post("/api/heartbeat/claude", headers={"Authorization": "Bearer " + worker})
+        self.assertEqual(roster(), ["codex", "claude"])
+        mcp_bridge._presence["claude"] = time.time() - 60
+        self.assertEqual(roster(), ["codex"])
+
     def test_leader_triggers_and_artifact_roundtrip(self):
         reg = self.client.post(
             "/api/register",

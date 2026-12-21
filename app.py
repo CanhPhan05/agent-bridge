@@ -455,7 +455,7 @@ def configure(cfg: dict, session_token: str = ""):
         agent_names=agent_names,
         default_mention=cfg.get("routing", {}).get("default", "none"),
         max_hops=max_hops,
-        online_checker=lambda: set(registry.get_active_names()) if registry else set(),
+        online_checker=_connected_active,
     )
     agents = AgentTrigger(registry, data_dir=data_dir)
 
@@ -511,15 +511,11 @@ def configure(cfg: dict, session_token: str = ""):
             # Presence expiry updates the status pills only: it does NOT deregister,
             # and nothing is posted to a channel.
             # Deregistration only happens via /api/deregister (wrapper shutdown)
-            # OR the 60s crash timeout below.
+            # OR the 15s crash timeout below.
             # Short timeout (10s) prevents slot theft when MCP tool calls are intermittent.
             try:
                 now = _time.time()
                 with mcp_bridge._presence_lock:
-                    currently_online = {
-                        name for name, ts in mcp_bridge._presence.items()
-                        if now - ts < mcp_bridge.PRESENCE_TIMEOUT
-                    }
                     currently_active = set()
                     for name, active in mcp_bridge._activity.items():
                         if active:
@@ -528,7 +524,7 @@ def configure(cfg: dict, session_token: str = ""):
                             else:
                                 mcp_bridge._activity[name] = False  # auto-expire
 
-                # Crash timeout: if a wrapper hasn't heartbeated for 60s,
+                # Crash timeout: if a wrapper hasn't heartbeated for 15s,
                 # it's dead — deregister it to free the slot.
                 _CRASH_TIMEOUT = 15
                 registered = set(registry.get_all_names())
@@ -544,7 +540,7 @@ def configure(cfg: dict, session_token: str = ""):
                         if result:
                             mcp_bridge.purge_identity(name)
                             registry.clean_renames_for(name)
-                            renamed = result.get("_renamed_back")
+                            renamed = _sync_timeout_rename(result)
                             if renamed:
                                 mcp_bridge.migrate_identity(renamed["old"], renamed["new"])
                                 store.rename_sender(renamed["old"], renamed["new"])
@@ -556,8 +552,10 @@ def configure(cfg: dict, session_token: str = ""):
                                     })
                                     asyncio.run_coroutine_threadsafe(_broadcast(rename_event), _event_loop)
 
+                currently_online = _connected_names()
                 if _known_online != currently_online and _event_loop:
-                    asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
+                    asyncio.run_coroutine_threadsafe(broadcast_agents(), _event_loop)
+                    asyncio.run_coroutine_threadsafe(broadcast_cluster(), _event_loop)
 
                 # Clear stale activity for agents that went offline
                 with mcp_bridge._presence_lock:
@@ -1005,8 +1003,37 @@ async def broadcast(msg: dict):
     ws_clients.difference_update(dead)
 
 
+def _sync_timeout_rename(result):
+    # A surviving numbered instance can revert to its base name on timeout.
+    # Follow it just as on graceful disconnect, including an elected leader.
+    renamed = result.get("_renamed_back")
+    if cluster and renamed:
+        cluster.rename_node(renamed["old"], renamed["new"])
+    return renamed
+
+
+def _connected_names() -> set[str]:
+    import time
+    import mcp_bridge
+    now = time.time()
+    if not registry:
+        return set()
+    return {n for n in registry.get_all_names() if mcp_bridge.is_online(n)
+            and (not cluster or cluster.has_heartbeat(n, now, mcp_bridge.PRESENCE_TIMEOUT))}
+
+
+def _connected_config():
+    live = _connected_names()
+    return {k: v for k, v in registry.get_agent_config().items() if k in live} if registry else {}
+
+
+def _connected_active():
+    return _connected_names().intersection(registry.get_active_names()) if registry else set()
+
+
 async def broadcast_status():
-    status = agents.get_status()
+    live = _connected_names()
+    status = {n: v for n, v in agents.get_status().items() if n in live}
     status["paused"] = any(router.is_paused(ch) for ch in room_settings.get("channels", ["general"]))
     data = json.dumps({"type": "status", "data": status})
     dead = set()
@@ -1122,7 +1149,7 @@ async def broadcast_hats():
 
 async def broadcast_agents():
     """Send updated agent config (from registry) to all WebSocket clients."""
-    agent_cfg = registry.get_agent_config() if registry else {}
+    agent_cfg = _connected_config()
     data = json.dumps({"type": "agents", "data": agent_cfg})
     dead = set()
     for client in list(ws_clients):
@@ -1153,7 +1180,7 @@ def _cluster_snapshot(*, include_join_token: bool = False) -> dict:
     import mcp_bridge
     snap = cluster.snapshot(
         registry=registry,
-        online_checker=mcp_bridge.is_online,
+        online_checker=_connected_names().__contains__,
         active_checker=mcp_bridge.is_active,
         roles_getter=mcp_bridge.get_role,
         include_join_token=include_join_token,
@@ -1254,7 +1281,7 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.send_text(json.dumps({"type": "settings", "data": room_settings}))
 
     # Send registered instances (used for pills/mentions)
-    agent_cfg = registry.get_agent_config() if registry else {}
+    agent_cfg = _connected_config()
     await websocket.send_text(json.dumps({"type": "agents", "data": agent_cfg}))
 
     # Send base agent colors (used for message coloring, no pills)
@@ -1288,7 +1315,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # Send pending instances (so late-connecting browsers still see the naming lightbox)
     if registry:
         for inst in registry.get_all().values():
-            if inst.get("state") == "pending":
+            if inst.get("state") == "pending" and inst["name"] in agent_cfg:
                 await websocket.send_text(json.dumps({
                     "type": "pending_instance",
                     "name": inst["name"],
@@ -1822,7 +1849,8 @@ async def api_send(request: Request):
 
 @app.get("/api/status")
 async def get_status():
-    status = agents.get_status()
+    live = _connected_names()
+    status = {n: v for n, v in agents.get_status().items() if n in live}
     status["paused"] = any(router.is_paused(ch) for ch in room_settings.get("channels", ["general"]))
     return status
 
@@ -2610,7 +2638,7 @@ async def poll_remote_triggers(agent_name: str, request: Request):
     if not agents:
         return JSONResponse({"notes": [], "leader_hint": ""})
     notes = agents.take_notes_for(target_name)
-    leader_hint = cluster.leader_hint_for(target_name) if cluster else ""
+    leader_hint = cluster.leader_hint_for(target_name, _connected_names()) if cluster else ""
     return JSONResponse({
         "name": target_name,
         "notes": notes,
@@ -3109,7 +3137,7 @@ async def start_session(request: Request):
 
     # Auto-fill cast from available agents if not fully provided
     if not cast:
-        online = registry.get_active_names() if registry else []
+        online = sorted(_connected_active())
         roles = tmpl.get("roles", [])
         cast = _auto_cast(roles, online, started_by)
         if not cast:
