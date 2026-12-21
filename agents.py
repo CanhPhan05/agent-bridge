@@ -72,6 +72,11 @@ class AgentTrigger:
             for name, info in instances.items()
         }
 
+    def take_notes_for(self, agent_name: str) -> list[dict]:
+        """Atomically drain queued triggers for an agent (used by remote HTTP wrappers)."""
+        queue_file = self._data_dir / f"{agent_name}_queue.jsonl"
+        return take_notes(queue_file)
+
     async def trigger(self, agent_name: str, message: str = "", channel: str = "general",
                       job_id: int | None = None, **kwargs):
         """Write to the agent's queue file. The worker terminal picks it up."""

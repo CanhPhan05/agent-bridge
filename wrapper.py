@@ -238,12 +238,33 @@ def _build_tmux_session_name(assigned_name: str, repo_slug: str) -> str:
 
 
 def _get_server_url(mcp_cfg: dict, transport: str) -> str:
-    """Build the MCP server URL for the given transport."""
+    """Build the MCP server URL for the given transport (supports remote hub host)."""
+    host = mcp_cfg.get("host") or "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     if transport == "sse":
+        if mcp_cfg.get("sse_url"):
+            return str(mcp_cfg["sse_url"])
         port = mcp_cfg.get("sse_port", 8201)
-        return f"http://127.0.0.1:{port}/sse"
+        return f"http://{host}:{port}/sse"
+    if mcp_cfg.get("http_url"):
+        return str(mcp_cfg["http_url"])
     port = mcp_cfg.get("http_port", 8200)
-    return f"http://127.0.0.1:{port}/mcp"
+    return f"http://{host}:{port}/mcp"
+
+
+def _normalize_hub_url(raw: str | None, default_port: int) -> tuple[str, str, bool]:
+    """Return (hub_base_url, hub_host, is_remote)."""
+    from urllib.parse import urlsplit
+    if not raw or not raw.strip():
+        return f"http://127.0.0.1:{default_port}", "127.0.0.1", False
+    val = raw.strip().rstrip("/")
+    if not val.startswith(("http://", "https://")):
+        val = f"http://{val}"
+    parts = urlsplit(val)
+    host = parts.hostname or "127.0.0.1"
+    is_remote = host not in ("127.0.0.1", "localhost", "::1")
+    return val, host, is_remote
 
 
 def _apply_mcp_inject(
@@ -431,17 +452,34 @@ def _build_provider_launch(
     return launch_args, launch_env, inject_env, settings_path
 
 
-def _register_instance(server_port: int, base: str, label: str | None = None) -> dict:
+def _register_instance(
+    server_url: str | int,
+    base: str,
+    label: str | None = None,
+    *,
+    join_token: str = "",
+    node_meta: dict | None = None,
+    role: str = "",
+) -> dict:
     import urllib.request
 
-    reg_body = json.dumps({"base": base, "label": label}).encode()
+    base_url = f"http://127.0.0.1:{server_url}" if isinstance(server_url, int) else str(server_url).rstrip("/")
+    payload: dict = {"base": base, "label": label}
+    if node_meta:
+        payload.update(node_meta)
+    if role:
+        payload["role"] = role
+    reg_body = json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"}
+    if join_token:
+        headers["X-Join-Token"] = join_token
     reg_req = urllib.request.Request(
-        f"http://127.0.0.1:{server_port}/api/register",
+        f"{base_url}/api/register",
         method="POST",
         data=reg_body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
-    with urllib.request.urlopen(reg_req, timeout=5) as reg_resp:
+    with urllib.request.urlopen(reg_req, timeout=8) as reg_resp:
         return json.loads(reg_resp.read())
 
 
@@ -473,11 +511,12 @@ _IDENTITY_HINT = (
 )
 
 
-def _fetch_role(server_port: int, agent_name: str) -> str:
+def _fetch_role(server_url: str | int, agent_name: str) -> str:
     """Fetch this agent's role from the server status endpoint."""
     try:
         import urllib.request
-        req = urllib.request.Request(f"http://127.0.0.1:{server_port}/api/roles")
+        base_url = f"http://127.0.0.1:{server_url}" if isinstance(server_url, int) else str(server_url).rstrip("/")
+        req = urllib.request.Request(f"{base_url}/api/roles")
         with urllib.request.urlopen(req, timeout=3) as resp:
             roles = json.loads(resp.read())
         return roles.get(agent_name, "")
@@ -485,28 +524,30 @@ def _fetch_role(server_port: int, agent_name: str) -> str:
         return ""
 
 
-def _fetch_active_rules(server_port: int, token: str = "") -> dict | None:
+def _fetch_active_rules(server_url: str | int, token: str = "") -> dict | None:
     """Fetch active rules from the server."""
     try:
         import urllib.request
+        base_url = f"http://127.0.0.1:{server_url}" if isinstance(server_url, int) else str(server_url).rstrip("/")
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        req = urllib.request.Request(f"http://127.0.0.1:{server_port}/api/rules/active", headers=headers)
+        req = urllib.request.Request(f"{base_url}/api/rules/active", headers=headers)
         with urllib.request.urlopen(req, timeout=3) as resp:
             return json.loads(resp.read())
     except Exception:
         return None
 
 
-def _report_rule_sync(server_port: int, agent_name: str, epoch: int, token: str = ""):
+def _report_rule_sync(server_url: str | int, agent_name: str, epoch: int, token: str = ""):
     """Report that this agent has seen rules at the given epoch."""
     try:
         import urllib.request
+        base_url = f"http://127.0.0.1:{server_url}" if isinstance(server_url, int) else str(server_url).rstrip("/")
         body = json.dumps({"epoch": epoch}).encode()
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(
-            f"http://127.0.0.1:{server_port}/api/rules/agent_sync/{agent_name}",
+            f"{base_url}/api/rules/agent_sync/{agent_name}",
             method="POST",
             data=body,
             headers=headers,
@@ -514,6 +555,49 @@ def _report_rule_sync(server_port: int, agent_name: str, epoch: int, token: str 
         urllib.request.urlopen(req, timeout=3)
     except Exception:
         pass
+
+
+def _fetch_remote_triggers(hub_url: str, agent_name: str, token: str) -> tuple[list[dict], str]:
+    """Poll the hub for queued @mention triggers when running on a separate machine."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"{hub_url.rstrip('/')}/api/triggers/{agent_name}",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read())
+        return data.get("notes", []) or [], str(data.get("leader_hint", "") or "")
+    except Exception:
+        return [], ""
+
+
+def _fetch_cluster_leader_hint(hub_url: str, agent_name: str, token: str) -> str:
+    """Best-effort Leader/Worker hint for local wrappers too."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"{hub_url.rstrip('/')}/api/cluster",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            snap = json.loads(resp.read())
+        leader = snap.get("leader")
+        if not leader:
+            return ""
+        if agent_name == leader:
+            workers = [
+                f"@{n['name']} [{n.get('machine') or 'local'}: {n.get('gpu') or n.get('hardware') or 'hw?'}]"
+                for n in snap.get("nodes", []) if n.get("name") != leader
+            ]
+            wstr = ", ".join(workers) if workers else "none yet"
+            return (f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
+                    f"Delegate work via @mentions and collect results. Workers: {wstr}.")
+        linfo = next((n for n in snap.get("nodes", []) if n.get("name") == leader), {})
+        return (f"CLUSTER WORKER: @{leader} ({linfo.get('machine') or 'hub'}) is the elected LEADER. "
+                f"Run tasks for your machine/hardware and report results back to @{leader}.")
+    except Exception:
+        return ""
 
 
 def _prompts_for(notes: list[dict]) -> list[tuple[str, bool]]:
@@ -553,17 +637,26 @@ def _one_line(text: str) -> str:
 
 
 def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = False, trigger_flag=None,
-                   server_port: int = 8300, agent_name: str = "", get_token_fn=None,
+                   server_port: int = 8300, hub_url: str = "", remote_mode: bool = False,
+                   agent_name: str = "", get_token_fn=None,
                    refresh_interval: int = 10, start_delay: float = 0):
-    """Poll queue file and inject an MCP read task when triggered."""
+    """Poll queue file (or hub HTTP endpoint in remote mode) and inject an MCP read task."""
+    base_url = hub_url.rstrip("/") if hub_url else f"http://127.0.0.1:{server_port}"
     first_mention = True
     last_rules_epoch = 0  # 0 = unknown/cold start — will inject on first trigger
+    last_leader_hint = ""
     trigger_count = 0
     time.sleep(start_delay)
     while True:
         try:
-            _, queue_file = get_identity_fn()
-            prompts = _prompts_for(take_notes(queue_file))
+            current_name, queue_file = get_identity_fn()
+            _token = get_token_fn() if get_token_fn else ""
+            leader_hint = ""
+            if remote_mode:
+                notes, leader_hint = _fetch_remote_triggers(base_url, current_name, _token)
+            else:
+                notes = take_notes(queue_file)
+            prompts = _prompts_for(notes)
             if prompts:
                 # Signal activity BEFORE injecting — covers the thinking phase
                 if trigger_flag is not None:
@@ -578,15 +671,22 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                     # Use current identity (may have changed via rename)
                     current_name, _ = get_identity_fn()
                     # Append role if set — check both current name and base name
-                    role = _fetch_role(server_port, current_name)
+                    role = _fetch_role(base_url, current_name)
                     if not role and current_name != agent_name:
-                        role = _fetch_role(server_port, agent_name)
+                        role = _fetch_role(base_url, agent_name)
                     if role:
                         prompt += f"\n\nROLE: {role}"
 
-                    # Smart rules injection: first trigger, epoch change, or periodic refresh
+                    # Append cluster Leader/Worker context when set or changed
                     _token = get_token_fn() if get_token_fn else ""
-                    rules_data = _fetch_active_rules(server_port, _token)
+                    if not leader_hint:
+                        leader_hint = _fetch_cluster_leader_hint(base_url, current_name, _token)
+                    if leader_hint and (leader_hint != last_leader_hint or trigger_count == 0):
+                        prompt += f"\n\n{leader_hint}"
+                        last_leader_hint = leader_hint
+
+                    # Smart rules injection: first trigger, epoch change, or periodic refresh
+                    rules_data = _fetch_active_rules(base_url, _token)
                     trigger_count += 1
                     if rules_data:
                         # Use server-side refresh_interval (live from settings UI)
@@ -601,7 +701,7 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                                 rules_text = "; ".join(rules_data["rules"])
                                 prompt += f"\n\nRULES:\n{rules_text}"
                             last_rules_epoch = rules_data["epoch"]
-                            _report_rule_sync(server_port, current_name, rules_data["epoch"], _token)
+                            _report_rule_sync(base_url, current_name, rules_data["epoch"], _token)
 
                     if first_mention and is_multi_instance:
                         prompt += _IDENTITY_HINT
@@ -636,14 +736,24 @@ def main():
     parser.add_argument("agent", choices=agent_names, help=f"Agent to wrap ({', '.join(agent_names)})")
     parser.add_argument("--no-restart", action="store_true", help="Do not restart on exit")
     parser.add_argument("--label", type=str, default=None, help="Custom display label")
-    # Per-project isolation flags (must match the server's flags so wrappers
-    # launched separately connect to the right instance). Values are consumed
-    # by apply_cli_overrides() above; listing here so --help shows them.
+    # Per-project isolation & multi-machine cluster flags
     parser.add_argument("--data-dir",      default=None, help="Override server.data_dir (path)")
     parser.add_argument("--port",          default=None, help="Override server.port (int)")
     parser.add_argument("--mcp-http-port", default=None, help="Override mcp.http_port (int)")
     parser.add_argument("--mcp-sse-port",  default=None, help="Override mcp.sse_port (int)")
     parser.add_argument("--upload-dir",    default=None, help="Override images.upload_dir (path)")
+    parser.add_argument("--hub",           default=os.environ.get("AGENTCHATTR_HUB_URL"),
+                        help="Remote hub URL, e.g. http://100.64.0.10:8300")
+    parser.add_argument("--join-token",    default=os.environ.get("AGENTCHATTR_JOIN_TOKEN", ""),
+                        help="Shared join token required by a remote hub")
+    parser.add_argument("--machine",       default=os.environ.get("AGENTCHATTR_MACHINE", ""),
+                        help="Machine name reported to the cluster (defaults to hostname)")
+    parser.add_argument("--hardware",      default=os.environ.get("AGENTCHATTR_HARDWARE", ""),
+                        help="Hardware/GPU description override (auto-detected via nvidia-smi if omitted)")
+    parser.add_argument("--tags",          default=os.environ.get("AGENTCHATTR_TAGS", ""),
+                        help="Comma-separated capability tags (e.g. gpu,cuda,hw-bench)")
+    parser.add_argument("--role",          default=os.environ.get("AGENTCHATTR_ROLE", ""),
+                        help="Optional initial role label (e.g. Leader, GPU-Worker)")
     args, extra = parser.parse_known_args()
 
     agent = args.agent
@@ -654,18 +764,38 @@ def main():
     data_dir = ROOT / config.get("server", {}).get("data_dir", "./data")
     data_dir.mkdir(parents=True, exist_ok=True)
     server_port = config.get("server", {}).get("port", 8300)
-    mcp_cfg = config.get("mcp", {})
+    hub_url, hub_host, is_remote = _normalize_hub_url(args.hub, server_port)
+    mcp_cfg = dict(config.get("mcp", {}))
+    if is_remote:
+        mcp_cfg["host"] = hub_host
+    join_token = (args.join_token or config.get("cluster", {}).get("join_token", "") or "").strip()
+
+    from cluster import detect_local_hardware
+    hw_info = detect_local_hardware()
+    node_meta = {
+        "machine": args.machine.strip() or hw_info["machine"],
+        "gpu": hw_info["gpu"],
+        "hardware": args.hardware.strip() or hw_info["hardware"],
+        "tags": [t.strip() for t in (args.tags or "").split(",") if t.strip()],
+    }
 
     try:
-        registration = _register_instance(server_port, agent, args.label)
+        registration = _register_instance(
+            hub_url, agent, args.label,
+            join_token=join_token,
+            node_meta=node_meta,
+            role=args.role.strip(),
+        )
     except Exception as exc:
-        print(f"  Registration failed ({exc}).")
-        print("  Wrapper cannot continue without a registered identity.")
+        print(f"  Registration failed against {hub_url} ({exc}).")
+        print("  Check that the hub is running and --join-token matches (for remote hubs).")
         sys.exit(1)
 
     assigned_name = registration["name"]
     assigned_token = registration["token"]
-    print(f"  Registered as: {assigned_name} (slot {registration.get('slot', '?')})")
+    mode_label = f"remote hub {hub_url}" if is_remote else f"local {hub_url}"
+    print(f"  Registered as: {assigned_name} (slot {registration.get('slot', '?')}) on {mode_label}")
+    print(f"  Node: {node_meta['machine']} | {node_meta['hardware']}")
 
     proxy = None
     proxy_url = None
@@ -686,10 +816,10 @@ def main():
 
         transport = inject_cfg.get("mcp_transport", "http")
         if transport == "sse":
-            upstream_base = f"http://127.0.0.1:{mcp_cfg.get('sse_port', 8201)}"
+            upstream_base = f"http://{hub_host}:{mcp_cfg.get('sse_port', 8201)}"
             proxy_path = "/sse"
         else:
-            upstream_base = f"http://127.0.0.1:{mcp_cfg.get('http_port', 8200)}"
+            upstream_base = f"http://{hub_host}:{mcp_cfg.get('http_port', 8200)}"
             proxy_path = "/mcp"
 
         proxy = McpIdentityProxy(
@@ -806,7 +936,7 @@ def main():
         while True:
             current_name, _ = get_identity()
             current_token = get_token()
-            url = f"http://127.0.0.1:{server_port}/api/heartbeat/{current_name}"
+            url = f"{hub_url}/api/heartbeat/{current_name}"
             try:
                 req = urllib.request.Request(
                     url,
@@ -822,7 +952,10 @@ def main():
             except urllib.error.HTTPError as exc:
                 if exc.code == 409:
                     try:
-                        replacement = _register_instance(server_port, agent, args.label)
+                        replacement = _register_instance(
+                            hub_url, agent, args.label,
+                            join_token=join_token, node_meta=node_meta, role=args.role.strip(),
+                        )
                         set_runtime_identity(replacement["name"], replacement["token"])
                         _notify_recovery(data_dir, replacement["name"])
                     except Exception:
@@ -850,7 +983,8 @@ def main():
             target=_queue_watcher,
             args=(get_identity, inject_fn),
             kwargs={"is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
-                    "server_port": server_port, "agent_name": assigned_name,
+                    "server_port": server_port, "hub_url": hub_url, "remote_mode": is_remote,
+                    "agent_name": assigned_name,
                     "get_token_fn": get_token, "refresh_interval": _refresh_interval,
                     "start_delay": CLI_START_TIME},
             daemon=True,
@@ -866,7 +1000,8 @@ def main():
                     target=_queue_watcher,
                     args=(get_identity, _watcher_inject_fn),
                     kwargs={"is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
-                            "server_port": server_port, "agent_name": assigned_name,
+                            "server_port": server_port, "hub_url": hub_url, "remote_mode": is_remote,
+                            "agent_name": assigned_name,
                             "get_token_fn": get_token, "refresh_interval": _refresh_interval},
                     daemon=True,
                 )
@@ -904,7 +1039,7 @@ def main():
                 if should_send:
                     current_name, _ = get_identity()
                     current_token = get_token()
-                    url = f"http://127.0.0.1:{server_port}/api/heartbeat/{current_name}"
+                    url = f"{hub_url}/api/heartbeat/{current_name}"
                     body = json.dumps({"active": active}).encode()
                     req = urllib.request.Request(
                         url,
@@ -964,7 +1099,7 @@ def main():
             current_name, _ = get_identity()
             current_token = get_token()
             dereg_req = urllib.request.Request(
-                f"http://127.0.0.1:{server_port}/api/deregister/{current_name}",
+                f"{hub_url}/api/deregister/{current_name}",
                 method="POST",
                 data=b"",
                 headers=_auth_headers(current_token),

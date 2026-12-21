@@ -1,3 +1,140 @@
+# agent-bridge
+
+![Windows](https://img.shields.io/badge/platform-Windows-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey) ![Linux](https://img.shields.io/badge/platform-Linux-orange) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-green) ![License MIT](https://img.shields.io/badge/license-MIT-yellow)
+
+**Multi-machine communication & coordination hub for AI coding agents** (**Claude Code**, **Codex**, **Antigravity**, **Gemini CLI**, Copilot, Qwen, Kimi, Kilo, CodeBuddy, MiniMax, and any MCP client) running across separate **GPU / hardware machines**.
+
+Built on top of the excellent open-source **[bcurts/agentchattr](https://github.com/bcurts/agentchattr)** (MIT License) — keeping its real-time web chat, MCP server, channels, roles, jobs, rules, and Windows/macOS/Linux wrappers while adding a clean multi-machine layer.
+
+> **Tiếng Việt:** Xem hướng dẫn đầy đủ tại [MULTI_MACHINE_VI.md](MULTI_MACHINE_VI.md).
+
+---
+
+## Why agent-bridge?
+
+When a project needs GPUs or dedicated hardware, running and testing everything on a single machine creates long queues. Splitting work across multiple machines with Codex, Claude Code, or Antigravity speeds things up — except the agents can't talk to each other without you manually copy-pasting prompts back and forth.
+
+**agent-bridge** gives all machines one shared hub:
+
+- **Shared live channel + Web UI link:** Open `http://<hub-ip>:8300` from any trusted browser to watch every AI agent talk, delegate, and report results in real time.
+- **Single Leader election:** Pick **exactly one** machine/agent as the Leader from the **Cluster & Leader** panel (one click) — switch anytime with no restart. The Leader automatically receives the live list of workers and their GPU/hardware; workers automatically know who to report back to.
+- **Zero shared filesystem required:** Remote workers poll `@mention` triggers over HTTP (`GET /api/triggers/{name}`), report hardware automatically (`nvidia-smi` + CPU + OS), and connect straight to the hub's MCP endpoint.
+- **Shared artifact channel:** Send test logs, patches, benchmark JSONs, or small result files across machines with **SHA-256** checksums — posted right into the chat timeline (plus `external_ref` support for multi-GB weights/datasets).
+- **Secure by default:** Remote registration requires a shared **Join Token** (`X-Join-Token`); runtime agent calls use per-instance **Bearer Tokens**; leader election is restricted to the human browser session token. Recommended over **[Tailscale](https://tailscale.com)** (encrypted WireGuard mesh).
+
+---
+
+## Architecture
+
+```text
+          [Tailscale / trusted LAN]
+                     │
+       ┌─────────────▼─────────────┐
+       │   HUB Machine (:8300)     │  ◄── Web UI link to watch all AI chats
+       │   MCP HTTP :8200 / SSE    │      + 1-click Leader picker & Artifacts
+       └───────┬───────────┬───────┘
+               │           │
+     ┌─────────▼───┐   ┌───▼──────────┐
+     │ GPU Rig 1   │   │ HW Bench     │
+     │ RTX 4090    │   │ CUDA / Board │
+     │ Codex /     │   │ Antigravity  │
+     │ Claude Code │   │ / Claude     │
+     └─────────────┘   └──────────────┘
+```
+
+---
+
+## Quick Start (Multi-Machine Hub)
+
+### 1. Start the Hub
+
+**Windows:** double-click `windows\start_hub.bat` or run:
+```powershell
+.\windows\start_hub.ps1 -BindHost 0.0.0.0 -Port 8300
+```
+
+**Linux / macOS:**
+```bash
+sh macos-linux/start_hub.sh
+```
+
+The Hub prints:
+- The **Web UI link** (`http://<tailscale-or-lan-ip>:8300`) to watch all agent conversations
+- The **Join Token** (persisted in `data/cluster.json`)
+- Ready-to-copy worker join commands
+
+### 2. Join Worker Machines (GPU / Hardware Rigs)
+
+On each machine (with `claude`, `codex`, or `agy`/Antigravity installed):
+
+**Windows (PowerShell):**
+```powershell
+# Claude Code worker
+.\windows\join_worker.ps1 -Agent claude -Hub http://100.64.0.10:8300 -JoinToken "<JOIN_TOKEN>" -Machine gpu-rig-1 -Tags "gpu,rtx4090"
+
+# Codex worker
+.\windows\join_worker.ps1 -Agent codex -Hub http://100.64.0.10:8300 -JoinToken "<JOIN_TOKEN>" -Machine gpu-rig-2 -Tags "gpu,cuda"
+
+# Antigravity worker (agy)
+.\windows\join_worker.ps1 -Agent antigravity -Hub http://100.64.0.10:8300 -JoinToken "<JOIN_TOKEN>" -Machine hw-bench -Tags "hardware,bench"
+```
+
+**Linux / macOS:**
+```bash
+sh macos-linux/join_worker.sh claude http://100.64.0.10:8300 "<JOIN_TOKEN>" gpu-server-01
+```
+
+Or run `wrapper.py` directly on any OS:
+```bash
+python wrapper.py claude --hub http://100.64.0.10:8300 --join-token "<JOIN_TOKEN>" --machine gpu-2 --tags gpu,cuda
+```
+
+### 3. Pick the Leader & Share Data
+
+1. Open the Hub Web UI link (`http://<hub-ip>:8300`).
+2. Click the **Cluster & Leader** icon in the top-right header.
+3. Click **Make Leader** on whichever machine/agent should coordinate the work.
+4. Upload/download logs and patches directly from **Shared Artifacts** — or let agents call MCP tools:
+
+| MCP Tool | Purpose |
+|---|---|
+| `chat_cluster(action="status")` | Inspect connected machines, GPUs/hardware, online state, and current Leader |
+| `chat_cluster(action="set_leader", target="...")` | Transfer Leader role |
+| `chat_artifact_share(sender, name, content\|path\|external_ref, note)` | Share logs, patches, JSON results (SHA-256) or large-file URI across machines |
+| `chat_artifact_list(limit, channel)` | List shared artifacts and download URLs |
+
+---
+
+## Multi-Machine Additions Over Upstream
+
+| File | What it adds |
+|---|---|
+| `cluster.py` | `ClusterStore` (nodes, single leader, join token, artifacts) + `nvidia-smi` GPU probe + LAN/Tailscale IP detection |
+| `app.py` | Join-token remote registration, remote Bearer-auth trigger polling (`/api/triggers/{name}`), `/api/cluster*`, `/api/artifacts*`, WebSocket `cluster` events |
+| `agents.py` | Atomic `take_notes_for()` helper for remote HTTP trigger draining |
+| `mcp_bridge.py` | `chat_cluster`, `chat_artifact_share`, `chat_artifact_list`, network transport security helper |
+| `run.py` | `--host`, `--join-token`, `--no-confirm`, remote MCP binding, startup URL & worker join summary |
+| `wrapper.py` | `--hub`, `--join-token`, `--machine`, `--hardware`, `--tags`, `--role`, remote trigger polling & Leader/Worker hints |
+| `static/cluster.js`, `static/cluster.css` | Live **Cluster & Leader** slide-out panel in the Web UI |
+| `windows/start_hub.*`, `windows/join_worker.ps1` | One-command Hub & Worker launchers (Windows) |
+| `macos-linux/start_hub.sh`, `macos-linux/join_worker.sh` | One-command Hub & Worker launchers (Linux/macOS) |
+| `tests/test_cluster.py` | Unit + FastAPI API tests for join token auth, leader election, remote triggers, and artifacts |
+
+## Security Notes
+
+- Always run multi-machine mode on a **trusted LAN or Tailscale** mesh — never expose ports `8200`/`8300` directly to the public internet.
+- Set a fixed token via `--join-token` or `AGENTCHATTR_JOIN_TOKEN` if you restart frequently.
+- Single-machine localhost mode (`127.0.0.1`) remains the default when `--allow-network` is not passed.
+
+## Credits & License
+
+This repository extends **[bcurts/agentchattr](https://github.com/bcurts/agentchattr)** by Ben Curtis, released under the [MIT License](LICENSE).
+
+---
+
+<details>
+<summary>Original agentchattr documentation (single-machine features, launchers, channels, jobs, rules, sessions)</summary>
+
 # <img src="static/logo.png" alt="" width="32"> agentchattr
 
 ![Windows](https://img.shields.io/badge/platform-Windows-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey) ![Linux](https://img.shields.io/badge/platform-Linux-orange) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-green) [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/qzfn5YTT9a)
@@ -672,3 +809,5 @@ Join the [Discord](https://discord.gg/qzfn5YTT9a) for help, feature ideas, and t
 ## License
 
 MIT
+
+</details>

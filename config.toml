@@ -104,6 +104,16 @@ max_agent_hops = 4          # pause after N agent-to-agent messages (0 = never)
 http_port = 8200
 sse_port = 8201
 
+[cluster]
+# Multi-machine hub settings (for coordinating agents across GPU / hardware rigs).
+# Leave enabled = false for normal single-machine localhost usage.
+enabled = false
+# Shared secret required for remote machines to register agents via /api/register.
+# If empty when binding to a non-localhost host, one is auto-generated and saved
+# to data/cluster.json (printed on hub startup).
+join_token = ""
+allow_remote_register = false
+
 [images]
 upload_dir = "./uploads"
 max_size_mb = 10

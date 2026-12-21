@@ -88,7 +88,11 @@ _MCP_INSTRUCTIONS = (
     "Propose a job with chat_propose_job only when the user asks, or when the task is scoped: a concrete "
     "outcome, a clear boundary, done criteria, an owner and a sensible size. Otherwise ask in chat. "
     "To offer an Accept/Dismiss card in a job, start the message with [suggestion]; Accept triggers you "
-    "with context."
+    "with context.\n\n"
+    "Multi-machine cluster: call chat_cluster(action='status') to see connected machines, GPUs/hardware, "
+    "and who is the elected Leader (only delegate tasks if you are the Leader; otherwise report results "
+    "back to them). Use chat_artifact_share to share test logs, patches, or small result files across "
+    "machines with SHA-256 checksums, and chat_artifact_list to browse shared artifacts."
 )
 
 # --- Tool implementations (shared between both servers) ---
@@ -936,10 +940,178 @@ def chat_summary(
     return f"Unknown action: {action}. Valid actions: read, write."
 
 
+def chat_cluster(
+    action: str = "status",
+    sender: str = "",
+    target: str = "",
+    channel: str = "general",
+    ctx: Context | None = None,
+) -> str:
+    """Inspect multi-machine cluster nodes, GPUs/hardware, and the elected Leader.
+
+    Actions:
+      - status: Return JSON with current leader, connected machines, GPUs/hardware, roles, and online state.
+      - set_leader: Transfer Leader role to `target` agent (only humans or the current leader should normally do this).
+    """
+    sender, err = _resolve_tool_identity(sender, ctx, field_name="sender", required=False)
+    if err:
+        return err
+    import app as _app
+    if not _app.cluster:
+        return json.dumps({"leader": None, "nodes": [], "artifacts": []})
+    action = (action or "status").strip().lower()
+    if action == "status":
+        snap = _app._cluster_snapshot(include_join_token=False)
+        return json.dumps(snap, indent=2, ensure_ascii=False)
+    if action == "set_leader":
+        new_leader = target.strip() or None
+        if new_leader and registry and not registry.is_registered(new_leader) and not _app.cluster.get_node(new_leader):
+            return f"Error: unknown agent/node '{new_leader}'."
+        prev, current = _app.cluster.set_leader(new_leader)
+        if prev != current and store:
+            if current:
+                node = _app.cluster.get_node(current) or {}
+                mach = f" ({node['machine']})" if node.get("machine") else ""
+                store.add("system", f"Leader set to @{current}{mach} (by {sender or 'agent'}).", channel=channel or "general")
+            else:
+                store.add("system", f"Leader cleared (was @{prev}).", channel=channel or "general")
+        return json.dumps({"ok": True, "previous": prev, "leader": current})
+    return f"Unknown action: {action}. Valid actions: status, set_leader."
+
+
+def chat_artifact_share(
+    sender: str,
+    name: str,
+    content: str = "",
+    path: str = "",
+    external_ref: str = "",
+    note: str = "",
+    channel: str = "general",
+    ctx: Context | None = None,
+) -> str:
+    """Share a test log, patch, benchmark JSON, or small file across machines with SHA-256 verification.
+
+    Provide ONE of:
+      - content: UTF-8 text content written directly as an artifact on the hub (best for remote agents!).
+      - path: local file path on the hub machine.
+      - external_ref: URI/shared-storage path for large files (model weights, datasets, checkpoints).
+    """
+    sender, err = _resolve_tool_identity(sender, ctx, field_name="sender", required=True)
+    if err:
+        return err
+    import app as _app
+    from cluster import safe_filename, sha256_file, storage_name
+    if not _app.cluster:
+        return "Error: cluster store unavailable."
+    raw_dir = "./uploads"
+    if config and "images" in config:
+        raw_dir = config["images"].get("upload_dir", raw_dir)
+    upload_dir = Path(raw_dir)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    clean_name = safe_filename(name)
+    node = _app.cluster.get_node(sender) or {}
+    machine = node.get("machine", "")
+    max_mb = (config or {}).get("attachments", {}).get("max_size_mb", 25)
+    max_bytes = int(max_mb * 1024 * 1024)
+
+    if external_ref.strip() and not content and not path:
+        record = _app.cluster.add_artifact(
+            name=clean_name, filename="", size=0, sha256="",
+            sender=sender, machine=machine, channel=channel or "general",
+            note=note, external_ref=external_ref.strip(),
+        )
+        if store:
+            store.add(
+                sender,
+                f"Shared external artifact **{clean_name}** (`{external_ref.strip()}`)"
+                + (f" — {note.strip()}" if note.strip() else ""),
+                channel=channel or "general",
+            )
+        return json.dumps({"ok": True, "artifact": record}, ensure_ascii=False)
+
+    stored = storage_name(clean_name)
+    dest = upload_dir / stored
+    if content:
+        data = content.encode("utf-8")
+        if len(data) > max_bytes:
+            return f"Error: artifact too large (max {max_mb} MB)."
+        dest.write_bytes(data)
+        size = len(data)
+    elif path:
+        src = Path(path)
+        if not src.is_file():
+            return f"Error: file not found on hub: {path}"
+        size = src.stat().st_size
+        if size > max_bytes:
+            return f"Error: artifact too large (max {max_mb} MB). Use external_ref for large weights/datasets."
+        import shutil
+        shutil.copy2(str(src), str(dest))
+    else:
+        return "Error: provide content, path, or external_ref."
+
+    digest = sha256_file(dest)
+    record = _app.cluster.add_artifact(
+        name=clean_name, filename=stored, size=size, sha256=digest,
+        sender=sender, machine=machine, channel=channel or "general", note=note,
+    )
+    if store:
+        mach_label = f" [{machine}]" if machine else ""
+        note_label = f" — {note.strip()}" if note.strip() else ""
+        store.add(
+            sender,
+            f"Shared artifact **{clean_name}**{mach_label} (`sha256:{digest[:12]}`, {size} bytes){note_label}",
+            channel=channel or "general",
+            attachments=[{
+                "name": clean_name, "url": f"/uploads/{stored}",
+                "size": size, "media_type": record["media_type"], "kind": "file",
+            }],
+        )
+    return json.dumps({"ok": True, "artifact": record}, ensure_ascii=False)
+
+
+def chat_artifact_list(limit: int = 20, channel: str = "") -> str:
+    """List recently shared cluster artifacts with download URLs and SHA-256 checksums."""
+    import app as _app
+    if not _app.cluster:
+        return json.dumps([])
+    return json.dumps(_app.cluster.list_artifacts(limit=limit, channel=channel), indent=2, ensure_ascii=False)
+
+
 _ALL_TOOLS = [
     chat_send, chat_read, chat_resync, chat_join, chat_who, chat_rules, chat_decision,
     chat_channels, chat_set_hat, chat_claim, chat_summary, chat_propose_job,
+    chat_cluster, chat_artifact_share, chat_artifact_list,
 ]
+
+
+def configure_network_security(host: str, allowed_hosts: list[str] | None = None):
+    """Allow FastMCP to bind to a LAN / Tailscale host when multi-machine mode is active."""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    if host not in ("0.0.0.0", "::"):
+        hosts.append(f"{host}:*")
+        origins.append(f"http://{host}:*")
+    for h in allowed_hosts or []:
+        h = str(h).strip()
+        if h:
+            hosts.append(f"{h}:*")
+            origins.append(f"http://{h}:*")
+    # When binding 0.0.0.0/:: on a trusted LAN/Tailscale mesh, disable strict
+    # localhost-only DNS rebinding rejection so remote GPU rigs can reach /mcp.
+    sec = (
+        TransportSecuritySettings(enable_dns_rebinding_protection=False)
+        if host in ("0.0.0.0", "::")
+        else TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(dict.fromkeys(hosts)),
+            allowed_origins=list(dict.fromkeys(origins)),
+        )
+    )
+    for srv in (mcp_http, mcp_sse):
+        srv.settings.host = host
+        srv.settings.transport_security = sec
 
 
 def _create_server(port: int) -> FastMCP:

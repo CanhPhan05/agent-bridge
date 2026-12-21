@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/static/style.css?v=264">
     <link rel="stylesheet" href="/static/sessions.css?v=223">
     <link rel="stylesheet" href="/static/jobs.css?v=225">
+    <link rel="stylesheet" href="/static/cluster.css?v=1">
     <link rel="icon" href="/static/favicon.ico">
 </head>
 <body>
@@ -23,6 +24,15 @@
             </div>
             <div class="header-right">
                 <div id="agent-status"></div>
+                <button class="settings-btn" id="cluster-toggle" onclick="toggleClusterPanel()" title="Cluster & Leader">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <rect x="2" y="2" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.2"/>
+                        <rect x="9.5" y="2" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.2"/>
+                        <rect x="5.75" y="9.5" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.2"/>
+                        <path d="M6.5 4.25h3M4.25 6.5V8h7.5V6.5M8 8v1.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>
+                    </svg>
+                    <span class="cluster-badge hidden" id="cluster-badge">0</span>
+                </button>
                 <button class="settings-btn" id="jobs-toggle" onclick="toggleJobsPanel()" title="Jobs">
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
                         <rect x="3" y="2" width="10" height="12" rx="1.5" stroke="currentColor" stroke-width="1.2"/>
@@ -248,6 +258,38 @@
                 </div>
                 <div id="rules-list"></div>
             </aside>
+            <aside id="cluster-panel" class="hidden">
+                <div class="cluster-header">
+                    <div class="cluster-header-left">
+                        <span>Cluster &amp; Leader</span>
+                        <span class="cluster-count" id="cluster-count">0/0 online</span>
+                    </div>
+                    <button class="cluster-btn" type="button" onclick="window.clusterUI.refresh()" title="Refresh cluster">Refresh</button>
+                </div>
+                <div class="cluster-body">
+                    <div id="cluster-toast" class="cluster-toast" role="status"></div>
+                    <div class="cluster-section">
+                        <div class="cluster-section-title"><span>Active Leader</span></div>
+                        <div id="cluster-leader-box" class="cluster-leader-card empty"></div>
+                    </div>
+                    <div class="cluster-section">
+                        <div class="cluster-section-title"><span>Machines &amp; Agents</span></div>
+                        <div id="cluster-nodes-list"></div>
+                    </div>
+                    <div class="cluster-section">
+                        <div class="cluster-section-title"><span>Shareable Link &amp; Worker Join</span></div>
+                        <div id="cluster-links-box" style="display:flex;flex-direction:column;gap:6px;"></div>
+                    </div>
+                    <div class="cluster-section">
+                        <div class="cluster-section-title">
+                            <span>Shared Artifacts</span>
+                            <button class="cluster-btn" type="button" onclick="document.getElementById('cluster-artifact-input').click()">+ Upload</button>
+                            <input type="file" id="cluster-artifact-input" style="display:none" onchange="window.clusterUI.upload(this)">
+                        </div>
+                        <div id="cluster-artifacts-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+                    </div>
+                </div>
+            </aside>
         </div>
 
         <div id="scroll-anchor" class="hidden" onclick="scrollToBottom()"><span class="unread-badge">0</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8l5 5 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
@@ -394,6 +436,7 @@
     <script src="/static/mentions.js?v=1"></script>
     <script src="/static/direct-command.js?v=1"></script>
     <script src="/static/agent-order.js?v=1"></script>
+    <script src="/static/cluster.js?v=1"></script>
     <script src="/static/chat.js?v=284"></script>
 </body>
 </html>

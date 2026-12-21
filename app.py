@@ -24,6 +24,7 @@ from schedules import ScheduleStore, parse_schedule_spec
 from router import Router
 from agents import AgentTrigger
 from registry import RuntimeRegistry
+from cluster import ClusterStore, safe_filename, sha256_file, storage_name
 from session_store import SessionStore, validate_session_template
 from session_engine import SessionEngine
 
@@ -40,6 +41,7 @@ schedules: ScheduleStore | None = None
 router: Router | None = None
 agents: AgentTrigger | None = None
 registry: RuntimeRegistry | None = None
+cluster: ClusterStore | None = None
 session_store: SessionStore | None = None
 session_engine: SessionEngine | None = None
 config: dict = {}
@@ -198,6 +200,18 @@ def _extract_agent_token(request: Request) -> str:
     return request.headers.get("x-agent-token", "").strip()
 
 
+def _extract_join_token(request: Request) -> str:
+    return (
+        request.headers.get("x-join-token", "").strip()
+        or request.query_params.get("join_token", "").strip()
+    )
+
+
+def _cluster_allows_remote(cfg: dict | None = None) -> bool:
+    c = (cfg if cfg is not None else config).get("cluster", {})
+    return bool(c.get("allow_remote_register") or c.get("enabled"))
+
+
 def _resolve_authenticated_agent(request: Request) -> dict | None:
     if not registry:
         return None
@@ -286,21 +300,49 @@ def _install_security_middleware(token: str, cfg: dict):
             if path == "/" or path.startswith("/static/") or public_roles or public_image:
                 return await call_next(request)
 
-            # Agent registration/heartbeat: loopback only (no remote agent minting).
+            # Agent registration/heartbeat: loopback by default.
+            # In multi-machine cluster mode, remote workers may register with the shared
+            # join token and call heartbeat/deregister with their instance Bearer token.
             if path.startswith(("/api/register", "/api/deregister/", "/api/heartbeat/")):
                 client_ip = request.client.host if request.client else ""
-                if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                is_loopback = client_ip in ("127.0.0.1", "::1", "localhost")
+                if is_loopback:
+                    return await call_next(request)
+                if _cluster_allows_remote(cfg):
+                    if path.startswith("/api/register"):
+                        join_tok = _extract_join_token(request)
+                        req_sess = request.headers.get("x-session-token", "")
+                        if req_sess and req_sess == _self.session_token:
+                            return await call_next(request)
+                        if _self.cluster and _self.cluster.verify_join_token(join_tok):
+                            return await call_next(request)
+                        return JSONResponse(
+                            {"error": "forbidden: invalid or missing X-Join-Token for remote registration"},
+                            status_code=403,
+                        )
+                    auth_header = request.headers.get("authorization", "")
+                    if auth_header.lower().startswith("bearer "):
+                        bearer = auth_header[7:].strip()
+                        if _self.registry and _self.registry.resolve_token(bearer):
+                            return await call_next(request)
                     return JSONResponse(
-                        {"error": f"forbidden: agent registration is restricted to local loopback. Source {client_ip} is not allowed."},
+                        {"error": "forbidden: valid agent Bearer token required for remote access"},
                         status_code=403,
                     )
-                return await call_next(request)
+                return JSONResponse(
+                    {"error": f"forbidden: agent registration is restricted to local loopback. Source {client_ip} is not allowed."},
+                    status_code=403,
+                )
 
             # --- Token check ---
             # Allow registered agents to authenticate via Bearer token
-            # for /api/messages and /api/send (no browser session needed).
+            # for agent-facing REST endpoints (no browser session needed).
             auth_header = request.headers.get("authorization", "")
-            if auth_header.lower().startswith("bearer ") and (path in ("/api/messages", "/api/send") or path.startswith("/api/rules/")):
+            _agent_bearer_allowed = (
+                path in ("/api/messages", "/api/send", "/api/cluster", "/api/cluster/node", "/api/artifacts")
+                or path.startswith(("/api/rules/", "/api/triggers/", "/api/artifacts/"))
+            )
+            if auth_header.lower().startswith("bearer ") and _agent_bearer_allowed:
                 bearer = auth_header[7:].strip()
                 if _self.registry and _self.registry.resolve_token(bearer):
                     return await call_next(request)
@@ -335,7 +377,7 @@ def _install_security_middleware(token: str, cfg: dict):
 
 
 def configure(cfg: dict, session_token: str = ""):
-    global store, rules, summaries, jobs, schedules, router, agents, registry, session_store, session_engine, config
+    global store, rules, summaries, jobs, schedules, router, agents, registry, cluster, session_store, session_engine, config
     config = cfg
     # --- Security: store the session token and install middleware ---
     _install_security_middleware(session_token, cfg)
@@ -382,6 +424,13 @@ def configure(cfg: dict, session_token: str = ""):
     registry = RuntimeRegistry(data_dir=data_dir)
     registry.seed(cfg.get("agents", {}))
     registry.on_change(_on_registry_change)
+
+    # Cluster: multi-machine node metadata, single leader election, and shared artifacts
+    cluster = ClusterStore(data_dir=data_dir, upload_dir=raw_upload_dir)
+    cluster_cfg = cfg.get("cluster", {})
+    if cluster_cfg.get("join_token") or _cluster_allows_remote(cfg):
+        cluster.ensure_join_token(cluster_cfg.get("join_token", ""))
+    cluster.on_change(_on_cluster_change)
 
     # Router starts with base agent names (backward compat for direct MCP users),
     # registry.on_change updates it dynamically when instances register/deregister
@@ -1068,6 +1117,31 @@ async def broadcast_agents():
     ws_clients.difference_update(dead)
 
 
+def _cluster_snapshot(*, include_join_token: bool = False) -> dict:
+    if not cluster:
+        return {"leader": None, "nodes": [], "artifacts": [], "lan_urls": [], "local_url": ""}
+    import mcp_bridge
+    return cluster.snapshot(
+        registry=registry,
+        online_checker=mcp_bridge.is_online,
+        active_checker=mcp_bridge.is_active,
+        roles_getter=mcp_bridge.get_role,
+        include_join_token=include_join_token,
+        server_port=config.get("server", {}).get("port", 8300),
+    )
+
+
+async def broadcast_cluster():
+    """Send updated cluster state (nodes, leader, artifacts) to all WebSocket clients."""
+    data = json.dumps({"type": "cluster", "data": _cluster_snapshot(include_join_token=True)})
+    await _broadcast(data)
+
+
+def _on_cluster_change():
+    if _event_loop:
+        asyncio.run_coroutine_threadsafe(broadcast_cluster(), _event_loop)
+
+
 def _on_registry_change():
     """Called from registry (any thread) when instances register/deregister/claim/rename."""
     # Update router with current agent names (base names + registered instances)
@@ -1081,6 +1155,7 @@ def _on_registry_change():
     if _event_loop:
         asyncio.run_coroutine_threadsafe(broadcast_agents(), _event_loop)
         asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
+        asyncio.run_coroutine_threadsafe(broadcast_cluster(), _event_loop)
 
 
 # --- WebSocket ---
@@ -1169,6 +1244,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
     # Send schedules
     await websocket.send_text(json.dumps({"type": "schedules", "data": schedules.list_all()}))
+
+    # Send cluster snapshot (nodes, hardware, leader, shared artifacts)
+    if cluster:
+        await websocket.send_text(json.dumps({
+            "type": "cluster",
+            "data": _cluster_snapshot(include_join_token=True),
+        }))
 
     # Send pending instances (so late-connecting browsers still see the naming lightbox)
     if registry:
@@ -2291,11 +2373,36 @@ async def register_agent(request: Request):
     import mcp_bridge
     with mcp_bridge._presence_lock:
         mcp_bridge._presence[result["name"]] = __import__("time").time()
+    # Optional cluster metadata from local or remote wrappers
+    if cluster:
+        client_ip = request.client.host if request.client else ""
+        is_remote = client_ip not in ("127.0.0.1", "::1", "localhost", "")
+        tags = body.get("tags")
+        if isinstance(tags, str):
+            tags = [t.strip() for t in tags.split(",") if t.strip()]
+        elif not isinstance(tags, list):
+            tags = []
+        cluster.register_node(
+            result["name"],
+            machine=str(body.get("machine", "") or ""),
+            hardware=str(body.get("hardware", "") or ""),
+            gpu=str(body.get("gpu", "") or ""),
+            host=client_ip,
+            tags=tags,
+            remote=is_remote,
+            notes=str(body.get("notes", "") or ""),
+        )
+    # Optional initial role requested by worker launcher
+    init_role = str(body.get("role", "") or "").strip()[:20]
+    if init_role:
+        mcp_bridge.set_role(result["name"], init_role)
     # If slot 1 was renamed (e.g. "claude" → "claude-1"), migrate state
     renamed = result.pop("_renamed_slot1", None)
     if renamed:
         mcp_bridge.migrate_identity(renamed["old"], renamed["new"])
         store.rename_sender(renamed["old"], renamed["new"])
+        if cluster:
+            cluster.rename_node(renamed["old"], renamed["new"])
         if _event_loop:
             rename_event = json.dumps({
                 "type": "agent_renamed",
@@ -2335,11 +2442,17 @@ async def deregister_agent(name: str, request: Request):
     import mcp_bridge
     mcp_bridge.purge_identity(name)
     registry.clean_renames_for(name)
+    if cluster:
+        was_leader = cluster.remove_node(name, clear_leader=True)
+        if was_leader and store:
+            store.add("system", f"Leader @{name} disconnected — please elect a new Leader in the Cluster panel.", channel="general")
     # If the remaining instance was renamed back (e.g. "claude-1" → "claude"), migrate state
     renamed = result.pop("_renamed_back", None)
     if renamed:
         mcp_bridge.migrate_identity(renamed["old"], renamed["new"])
         store.rename_sender(renamed["old"], renamed["new"])
+        if cluster:
+            cluster.rename_node(renamed["old"], renamed["new"])
         if _event_loop:
             rename_event = json.dumps({
                 "type": "agent_renamed",
@@ -2381,6 +2494,8 @@ async def rename_agent_label(name: str, request: Request):
 
     import mcp_bridge
     mcp_bridge.migrate_identity(name, new_id)
+    if cluster:
+        cluster.rename_node(name, new_id)
     # Update sender on all historical messages
     store.rename_sender(name, new_id)
     return JSONResponse({"ok": True, "new_name": new_id})
@@ -2404,6 +2519,9 @@ async def heartbeat(agent_name: str, request: Request):
     current_name = auth_inst["name"] if auth_inst else agent_name
     with mcp_bridge._presence_lock:
         mcp_bridge._presence[current_name] = __import__("time").time()
+    if cluster:
+        client_ip = request.client.host if request.client else ""
+        cluster.touch_node(current_name, host=client_ip)
     # Optional activity report from wrapper's terminal monitor
     _activity_changed = False
     try:
@@ -2442,6 +2560,201 @@ async def heartbeat(agent_name: str, request: Request):
                 with mcp_bridge._presence_lock:
                     mcp_bridge._presence[canonical] = now
     return resp
+
+
+# --- Multi-machine Cluster, Leader Election, Remote Triggers & Artifacts ---
+
+@app.get("/api/triggers/{agent_name}")
+async def poll_remote_triggers(agent_name: str, request: Request):
+    """Remote HTTP wrappers poll this endpoint to atomically drain pending @mention triggers."""
+    auth_inst = _resolve_authenticated_agent(request)
+    presented_token = _extract_agent_token(request)
+    if presented_token and not auth_inst:
+        return JSONResponse({"error": "stale_session"}, status_code=409)
+    if not auth_inst:
+        return JSONResponse({"error": "authenticated agent Bearer token required"}, status_code=403)
+    target_name = auth_inst["name"]
+    if not agents:
+        return JSONResponse({"notes": [], "leader_hint": ""})
+    notes = agents.take_notes_for(target_name)
+    leader_hint = cluster.leader_hint_for(target_name) if cluster else ""
+    return JSONResponse({
+        "name": target_name,
+        "notes": notes,
+        "leader": cluster.get_leader() if cluster else None,
+        "leader_hint": leader_hint,
+    })
+
+
+@app.get("/api/cluster")
+async def get_cluster_status(request: Request):
+    """Return cluster nodes, hardware info, elected leader, and recent artifacts."""
+    # Only browser session token receives the join token (agents do not need it).
+    req_sess = request.headers.get("x-session-token") or request.query_params.get("token")
+    is_human = bool(req_sess and req_sess == session_token)
+    return JSONResponse(_cluster_snapshot(include_join_token=is_human))
+
+
+@app.post("/api/cluster/node")
+async def update_cluster_node(request: Request):
+    """Update machine/hardware/GPU metadata for an agent node."""
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    auth_inst = _resolve_authenticated_agent(request)
+    agent_name = auth_inst["name"] if auth_inst else str(body.get("name", "")).strip()
+    if not agent_name:
+        return JSONResponse({"error": "name is required"}, status_code=400)
+    tags = body.get("tags")
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+    elif not isinstance(tags, list):
+        tags = None
+    client_ip = request.client.host if request.client else ""
+    node = cluster.register_node(
+        agent_name,
+        machine=str(body.get("machine", "") or ""),
+        hardware=str(body.get("hardware", "") or ""),
+        gpu=str(body.get("gpu", "") or ""),
+        host=client_ip,
+        tags=tags,
+        remote=client_ip not in ("127.0.0.1", "::1", "localhost", ""),
+        notes=str(body.get("notes", "") or ""),
+    )
+    return JSONResponse({"ok": True, "node": node})
+
+
+@app.post("/api/cluster/leader")
+async def set_cluster_leader(request: Request):
+    """Elect or clear the single active cluster Leader (human browser session only)."""
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    raw = body.get("leader")
+    target = str(raw).strip() if isinstance(raw, str) and raw.strip() else None
+    if target and registry and not registry.is_registered(target) and not cluster.get_node(target):
+        return JSONResponse({"error": f"unknown agent/node: {target}"}, status_code=404)
+    prev, current = cluster.set_leader(target)
+    if prev != current and store:
+        channel = str(body.get("channel") or "general").strip() or "general"
+        if current:
+            node = cluster.get_node(current) or {}
+            mach = f" ({node['machine']})" if node.get("machine") else ""
+            hw = f" — {node['gpu']}" if node.get("gpu") else ""
+            store.add("system", f"Leader set to @{current}{mach}{hw}.", channel=channel)
+        else:
+            store.add("system", f"Leader cleared (was @{prev}).", channel=channel)
+    await broadcast_cluster()
+    return JSONResponse({"ok": True, "previous": prev, "leader": current})
+
+
+@app.get("/api/artifacts")
+async def list_artifacts(limit: int = 50, channel: str = ""):
+    if not cluster:
+        return JSONResponse({"artifacts": []})
+    return JSONResponse({"artifacts": cluster.list_artifacts(limit=limit, channel=channel)})
+
+
+@app.post("/api/artifacts")
+async def upload_artifact(
+    request: Request,
+    file: UploadFile = File(...),
+    display_name: str | None = Form(None),
+    channel: str = Form("general"),
+    note: str = Form(""),
+    sender: str = Form(""),
+    machine: str = Form(""),
+    post_message: str = Form("true"),
+):
+    """Upload a shared file/log/patch across machines with SHA-256 verification."""
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    upload_dir = Path(config.get("images", {}).get("upload_dir", "./uploads"))
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    auth_inst = _resolve_authenticated_agent(request)
+    resolved_sender = auth_inst["name"] if auth_inst else (sender.strip() or room_settings.get("username", "user"))
+    if not machine and cluster.get_node(resolved_sender):
+        machine = cluster.get_node(resolved_sender).get("machine", "")
+
+    name = safe_filename(display_name or file.filename or "artifact")
+    file_cfg = config.get("attachments", {})
+    max_mb = file_cfg.get("max_size_mb", 25)
+    max_bytes = int(max_mb * 1024 * 1024)
+    stored = storage_name(name)
+    filepath = upload_dir / stored
+    size = 0
+    try:
+        with filepath.open("xb") as dest:
+            while chunk := await file.read(64 * 1024):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise ValueError(f"artifact too large (max {max_mb} MB)")
+                dest.write(chunk)
+    except ValueError as exc:
+        filepath.unlink(missing_ok=True)
+        return JSONResponse({"error": str(exc)}, status_code=413)
+    except BaseException:
+        filepath.unlink(missing_ok=True)
+        raise
+
+    digest = sha256_file(filepath)
+    record = cluster.add_artifact(
+        name=name,
+        filename=stored,
+        size=size,
+        sha256=digest,
+        sender=resolved_sender,
+        machine=machine,
+        channel=channel or "general",
+        note=note,
+    )
+    if post_message.strip().lower() not in ("false", "0", "no") and store:
+        short_hash = digest[:12]
+        mach_label = f" [{machine}]" if machine else ""
+        note_label = f" — {note.strip()}" if note.strip() else ""
+        store.add(
+            resolved_sender,
+            f"Shared artifact **{name}**{mach_label} (`sha256:{short_hash}`, {size} bytes){note_label}",
+            channel=channel or "general",
+            attachments=[{
+                "name": name,
+                "url": f"/uploads/{stored}",
+                "size": size,
+                "media_type": record["media_type"],
+                "kind": "image" if Path(name).suffix.lower() in IMAGE_UPLOAD_EXTS else "file",
+            }],
+        )
+    return JSONResponse({"ok": True, "artifact": record})
+
+
+@app.get("/api/artifacts/{artifact_id}/download")
+async def download_artifact(artifact_id: str):
+    if not cluster:
+        return JSONResponse({"error": "cluster not initialized"}, status_code=503)
+    record = cluster.get_artifact(artifact_id)
+    if not record or not record.get("filename"):
+        return JSONResponse({"error": "artifact not found"}, status_code=404)
+    upload_dir = Path(config.get("images", {}).get("upload_dir", "./uploads"))
+    filepath = (upload_dir / record["filename"]).resolve()
+    if not filepath.is_relative_to(upload_dir.resolve()) or not filepath.is_file():
+        return JSONResponse({"error": "artifact file missing"}, status_code=404)
+    return FileResponse(
+        filepath,
+        media_type="application/octet-stream",
+        filename=safe_filename(record.get("name") or filepath.name),
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "X-Artifact-SHA256": record.get("sha256", ""),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # --- Open agent session in terminal ---

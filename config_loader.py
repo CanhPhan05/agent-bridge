@@ -28,20 +28,24 @@ ROOT = Path(__file__).parent
 
 # Mapping: env var name → (config section, key, is_int)
 _ENV_OVERRIDES = [
-    ("AGENTCHATTR_DATA_DIR",      "server", "data_dir",   False),
-    ("AGENTCHATTR_PORT",          "server", "port",       True),
-    ("AGENTCHATTR_MCP_HTTP_PORT", "mcp",    "http_port",  True),
-    ("AGENTCHATTR_MCP_SSE_PORT",  "mcp",    "sse_port",   True),
-    ("AGENTCHATTR_UPLOAD_DIR",    "images", "upload_dir", False),
+    ("AGENTCHATTR_DATA_DIR",      "server",  "data_dir",              False),
+    ("AGENTCHATTR_HOST",          "server",  "host",                  False),
+    ("AGENTCHATTR_PORT",          "server",  "port",                  True),
+    ("AGENTCHATTR_MCP_HTTP_PORT", "mcp",     "http_port",             True),
+    ("AGENTCHATTR_MCP_SSE_PORT",  "mcp",     "sse_port",              True),
+    ("AGENTCHATTR_UPLOAD_DIR",    "images",  "upload_dir",            False),
+    ("AGENTCHATTR_JOIN_TOKEN",    "cluster", "join_token",            False),
 ]
 
 # Mapping: CLI flag → env var (for apply_cli_overrides)
 CLI_OVERRIDE_FLAGS = [
     ("--data-dir",      "AGENTCHATTR_DATA_DIR"),
+    ("--host",          "AGENTCHATTR_HOST"),
     ("--port",          "AGENTCHATTR_PORT"),
     ("--mcp-http-port", "AGENTCHATTR_MCP_HTTP_PORT"),
     ("--mcp-sse-port",  "AGENTCHATTR_MCP_SSE_PORT"),
     ("--upload-dir",    "AGENTCHATTR_UPLOAD_DIR"),
+    ("--join-token",    "AGENTCHATTR_JOIN_TOKEN"),
 ]
 
 
@@ -93,10 +97,13 @@ def _apply_env_overrides(config: dict) -> None:
         else:
             # Path values: resolve relative paths against current working dir,
             # not against agentchattr's install directory.
-            p = Path(raw)
-            if not p.is_absolute():
-                p = (Path.cwd() / p).resolve()
-            value = str(p)
+            if key in ("data_dir", "upload_dir"):
+                p = Path(raw)
+                if not p.is_absolute():
+                    p = (Path.cwd() / p).resolve()
+                value = str(p)
+            else:
+                value = raw.strip()
         config.setdefault(section, {})[key] = value
 
 

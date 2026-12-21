@@ -25,12 +25,16 @@ def _parse_args():
                "each process.",
     )
     parser.add_argument("--data-dir",      default=None, help="Override server.data_dir (path)")
+    parser.add_argument("--host",          default=None, help="Override server.host (e.g. 0.0.0.0 or Tailscale IP)")
     parser.add_argument("--port",          default=None, help="Override server.port (int)")
     parser.add_argument("--mcp-http-port", default=None, help="Override mcp.http_port (int)")
     parser.add_argument("--mcp-sse-port",  default=None, help="Override mcp.sse_port (int)")
     parser.add_argument("--upload-dir",    default=None, help="Override images.upload_dir (path)")
+    parser.add_argument("--join-token",    default=None, help="Shared secret for remote worker registration")
     parser.add_argument("--allow-network", action="store_true",
-                        help="Allow binding to non-localhost hosts (with confirmation).")
+                        help="Allow binding to non-localhost hosts (enables multi-machine cluster mode).")
+    parser.add_argument("--no-confirm", action="store_true",
+                        help="Skip interactive YES prompt when starting with --allow-network on a trusted LAN/Tailscale.")
     return parser.parse_args()
 
 
@@ -50,7 +54,7 @@ def main():
     # Parse flags for --help support; the actual env propagation happens via
     # the shared config_loader.apply_cli_overrides helper so run.py and the
     # wrappers use identical extraction logic.
-    _parse_args()
+    args = _parse_args()
 
     from config_loader import apply_cli_overrides, load_config
     apply_cli_overrides()
@@ -62,6 +66,32 @@ def main():
 
     config = load_config(ROOT)
 
+    # Multi-machine hub mode: --allow-network automatically enables remote worker registration
+    # guarded by a shared join token (unless disabled explicitly).
+    host = config.get("server", {}).get("host", "127.0.0.1")
+    is_network_host = host not in ("127.0.0.1", "localhost", "::1")
+    if is_network_host and not args.allow_network:
+        print(f"\n  !! SECURITY WARNING — binding to {host} !!")
+        print("  Pass --allow-network to start in multi-machine mode (use on trusted LAN/Tailscale only).\n")
+        sys.exit(1)
+    if args.allow_network or is_network_host:
+        config.setdefault("cluster", {})["enabled"] = True
+        config.setdefault("cluster", {})["allow_remote_register"] = True
+
+    if is_network_host and not args.no_confirm:
+        print(f"\n  !! SECURITY WARNING — binding to {host} !!")
+        print("  This exposes the hub to your LAN / Tailscale network.")
+        print("  - Use Tailscale (WireGuard encrypted) rather than public WiFi/internet.")
+        print("  - Remote workers must authenticate with the cluster Join Token.")
+        print("  - Tip: pass --no-confirm to skip this prompt in launcher scripts.\n")
+        try:
+            confirm = input("  Type YES to accept these risks and start: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            confirm = ""
+        if confirm != "YES":
+            print("  Aborted.\n")
+            sys.exit(1)
+
     # --- Security: generate a random session token (in-memory only) ---
     session_token = secrets.token_hex(32)
 
@@ -70,7 +100,7 @@ def main():
     configure(config, session_token=session_token)
 
     # Share stores with the MCP bridge
-    from app import store, rules, summaries, jobs, room_settings, registry, router as app_router, agents as app_agents, session_engine, session_store
+    from app import store, rules, summaries, jobs, room_settings, registry, cluster, router as app_router, agents as app_agents, session_engine, session_store
     import mcp_bridge
     mcp_bridge.store = store
     mcp_bridge.rules = rules
@@ -94,6 +124,7 @@ def main():
     sse_port = config.get("mcp", {}).get("sse_port", 8201)
     mcp_bridge.mcp_http.settings.port = http_port
     mcp_bridge.mcp_sse.settings.port = sse_port
+    mcp_bridge.configure_network_security(host, config.get("server", {}).get("allowed_hosts", []))
 
     threading.Thread(target=mcp_bridge.run_http_server, daemon=True).start()
     threading.Thread(target=mcp_bridge.run_sse_server, daemon=True).start()
@@ -142,41 +173,31 @@ def main():
 
     # Run web server
     import uvicorn
-    host = config.get("server", {}).get("host", "127.0.0.1")
     port = config.get("server", {}).get("port", 8300)
 
-    # --- Security: warn if binding to a non-localhost address ---
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"\n  !! SECURITY WARNING — binding to {host} !!")
-        print("  This exposes agentchattr to your local network.")
-        print()
-        print("  Risks:")
-        print("  - No TLS: traffic (including session token) is plaintext")
-        print("  - Anyone on your network can sniff the token and gain full access")
-        print("  - With the token, anyone can @mention agents and trigger tool execution")
-        print("  - If agents run with auto-approve, this means remote code execution")
-        print()
-        print("  Only use this on a trusted home network. Never on public/shared WiFi.")
-        if "--allow-network" not in sys.argv:
-            print("  Pass --allow-network to start anyway, or set host to 127.0.0.1.\n")
-            sys.exit(1)
-        else:
-            print()
-            try:
-                confirm = input("  Type YES to accept these risks and start: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                confirm = ""
-            if confirm != "YES":
-                print("  Aborted.\n")
-                sys.exit(1)
+    from cluster import detect_local_ips
+    lan_ips = detect_local_ips()
+    display_host = lan_ips[0] if (host in ("0.0.0.0", "::") and lan_ips) else host
+    join_token = cluster.get_join_token() if cluster else ""
 
-    print(f"\n  agentchattr")
-    print(f"  Web UI:  http://{host}:{port}")
-    print(f"  MCP HTTP: http://{host}:{http_port}/mcp  (Claude, Codex)")
-    print(f"  MCP SSE:  http://{host}:{sse_port}/sse   (Gemini)")
-    print(f"  Data:    {data_dir}")
+    print(f"\n  agentchattr (Multi-Machine GPU Hub)")
+    print(f"  Web UI (local):  http://127.0.0.1:{port}")
+    if is_network_host:
+        for ip in lan_ips:
+            print(f"  Web UI (remote): http://{ip}:{port}")
+    print(f"  MCP HTTP:        http://{display_host}:{http_port}/mcp  (Claude, Codex, Antigravity)")
+    print(f"  MCP SSE:         http://{display_host}:{sse_port}/sse   (Gemini)")
+    print(f"  Data:            {data_dir}")
     print(f"  Agents auto-trigger on @mention")
-    print(f"\n  Session token: {session_token}\n")
+    print(f"\n  Session token:   {session_token}")
+    if is_network_host and join_token:
+        print(f"  Join token:      {join_token}")
+        print(f"\n  Worker join example (run on any GPU/hardware machine):")
+        print(f"    python wrapper.py claude --hub http://{display_host}:{port} --join-token {join_token} --machine gpu-2")
+        print(f"    python wrapper.py codex  --hub http://{display_host}:{port} --join-token {join_token} --machine gpu-2")
+        print(f"    python wrapper.py antigravity --hub http://{display_host}:{port} --join-token {join_token} --machine hw-bench\n")
+    else:
+        print()
 
     # websockets-sansio, where this uvicorn has it: the older "websockets"
     # implementation fails an internal check when it waits on a slow page from two
