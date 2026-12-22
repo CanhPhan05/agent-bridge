@@ -1,4 +1,4 @@
-/* agentchattr — WebSocket client */
+/* agent-bridge — WebSocket client */
 
 // Session token injected by the server into the HTML page.
 // Sent with every API call and WebSocket connection to authenticate.
@@ -284,7 +284,7 @@ async function checkForUpdate() {
         }
 
         const label = data.state === 'upstream_update' ? 'Upstream update available' : 'Update available';
-        pill.href = data.url || 'https://github.com/bcurts/agentchattr/releases';
+        pill.href = data.url || 'https://github.com/CanhPhan05/agent-bridge/releases';
         pill.innerHTML = `<span>${label}</span><button class="update-dismiss" onclick="dismissUpdate(event, ${jsArg(data.latest)})" title="Dismiss">&times;</button>`;
         pill.classList.remove('hidden');
     } catch {
@@ -2426,7 +2426,7 @@ async function exportHistory() {
         const blob = await resp.blob();
         const disposition = resp.headers.get('Content-Disposition') || '';
         const match = disposition.match(/filename="(.+?)"/);
-        const filename = match ? match[1] : 'agentchattr-export.zip';
+        const filename = match ? match[1] : 'agent-bridge-export.zip';
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = filename;

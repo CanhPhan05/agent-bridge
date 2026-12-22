@@ -389,6 +389,7 @@ class ClusterStore:
             return (
                 f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
                 f"Coordinate tasks, delegate hardware/GPU work via @mentions, and collect results. "
+                f"When a worker asks for work, give it one concrete task by @mention; if there is none, do not reply. "
                 f"Workers: {worker_str}. Use chat_cluster(action='status') for live details."
             )
         linfo = nodes.get(leader, {})

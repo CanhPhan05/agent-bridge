@@ -111,7 +111,7 @@ function renderChannelTabs() {
 }
 
 // ---------------------------------------------------------------------------
-// Sidebar (Discord/Slack-style vertical list)
+// Sidebar (vertical list)
 // ---------------------------------------------------------------------------
 
 // --- Drag a channel to reorder the sidebar list ---
@@ -681,7 +681,6 @@ const SIDEBAR_WIDTH_KEY = 'agentchattr-channel-sidebar-w';
 function setChannelSidebarMode(mode, persist = true) {
     const sidebar = document.getElementById('channel-sidebar');
     const top = document.getElementById('channel-sidebar-top');
-    const support = document.querySelector('.channel-support');
     const updatePill = document.getElementById('update-pill');
     if (!sidebar) return;
 
@@ -689,16 +688,12 @@ function setChannelSidebarMode(mode, persist = true) {
     document.body.classList.toggle('channels-in-sidebar', on);
     sidebar.classList.toggle('hidden', !on);
 
-    // Move support link + update pill into the sidebar top when sidebar is
-    // active, and back to the top bar when it's off. Update pill goes first
-    // so it sits above support when visible.
+    // The update pill sits on top of the sidebar, or in the top bar without one.
     const rightBar = document.querySelector('#channel-bar .channel-bar-right');
     if (on && top) {
         if (updatePill && updatePill.parentElement !== top) top.appendChild(updatePill);
-        if (support && support.parentElement !== top) top.appendChild(support);
     } else if (!on && rightBar) {
         if (updatePill && updatePill.parentElement !== rightBar) rightBar.appendChild(updatePill);
-        if (support && support.parentElement !== rightBar) rightBar.appendChild(support);
     }
 
     if (persist) localStorage.setItem(SIDEBAR_MODE_KEY, mode);
@@ -706,23 +701,6 @@ function setChannelSidebarMode(mode, persist = true) {
     if (setting && setting.value !== mode) setting.value = mode;
 
     if (on) renderChannelSidebar();
-    _updateSupportLabel();
-}
-
-// Swap "Support development" → "Support" when the sidebar is narrow, so the
-// text doesn't truncate. Width threshold tuned to match the pill's padding
-// plus the heart glyph.
-function _updateSupportLabel() {
-    const label = document.querySelector('.channel-support .support-label');
-    if (!label) return;
-    const inSidebar = document.body.classList.contains('channels-in-sidebar');
-    if (!inSidebar) {
-        label.textContent = ' Support development';
-        return;
-    }
-    const panel = document.getElementById('channel-sidebar');
-    const w = panel ? panel.offsetWidth : 200;
-    label.textContent = w < 200 ? ' Support' : ' Support development';
 }
 
 function setupChannelSidebarGrip() {
@@ -752,7 +730,6 @@ function setupChannelSidebarGrip() {
         const newWidth = Math.min(Math.max(startWidth + delta, 140), 400);
         panel.style.setProperty('--channel-sidebar-w', newWidth + 'px');
         panel.style.width = newWidth + 'px';
-        _updateSupportLabel();
     });
 
     document.addEventListener('mouseup', () => {

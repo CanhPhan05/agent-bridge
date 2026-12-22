@@ -710,11 +710,11 @@ body.archive-no-select * {
 
 /* Suggestion messages in jobs */
 .job-suggestion {
-    border: 1px solid rgba(124, 58, 237, 0.2);
+    border: 1px solid rgba(10, 132, 255, 0.2);
     border-radius: var(--radius-md);
     margin: 4px 8px;
     padding: 8px 10px;
-    background: rgba(124, 58, 237, 0.04);
+    background: rgba(10, 132, 255, 0.04);
 }
 
 .suggestion-pill {

@@ -1,0 +1,242 @@
+/* agent-bridge glass theme. Loaded last: it re-tunes the design tokens and turns the
+   main surfaces into floating frosted panels.
+
+   Blur is only used on a handful of fixed surfaces. Chat bubbles are translucent but
+   not blurred, because a long history would make every scroll repaint very slow. */
+
+:root {
+    --glass-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0.06)), rgba(20, 28, 54, 0.34);
+    --glass-bg-strong: rgba(32, 37, 54, 0.80);
+    --glass-line: rgba(255, 255, 255, 0.19);
+    --glass-blur: blur(28px) saturate(180%);
+    --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 10px 34px rgba(3, 7, 20, 0.36);
+    --glass-gap: 10px;
+
+    --bg: #18224a;
+    --bg-header: #1f2536;           /* menus and dialogs without blur stay readable */
+    --bg-input: rgba(10, 16, 38, 0.44);
+    --bg-msg: rgba(255, 255, 255, 0.06);
+    --bg-msg-hover: rgba(255, 255, 255, 0.09);
+    --bg-elevated: #262d42;
+    --bg-subtle: rgba(255, 255, 255, 0.07);
+
+    --border: rgba(255, 255, 255, 0.11);
+    --border-strong: rgba(255, 255, 255, 0.20);
+    --border-subtle: rgba(255, 255, 255, 0.08);
+
+    --text: #edf0f8;
+    --text-dim: #bcc6de;
+    --text-system: #bcc6de;
+    --text-muted: #cfd6ea;
+
+    --accent: #0a84ff;
+    --accent-soft: rgba(10, 132, 255, 0.20);
+    --accent-hover: rgba(10, 132, 255, 0.28);
+    --user-color: #8cc8ff;
+    --system-color: #bcc6de;
+    --success: #30d158;
+    --online: #30d158;
+    --danger: #ff453a;
+    --error-color: #ff6961;
+    --warning: #ffd60a;
+    --info: #64d2ff;
+
+    --radius-sm: 8px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-xl: 20px;
+    --sb-card-radius: 14px;
+}
+
+body.high-contrast {
+    --glass-bg: rgba(22, 27, 42, 0.92);
+    --glass-line: rgba(255, 255, 255, 0.28);
+    --border: rgba(255, 255, 255, 0.24);
+    --text: #fff;
+    --text-dim: #ccd3e6;
+    --text-system: #bcc5dc;
+}
+
+body {
+    background:
+        radial-gradient(60vw 70vh at 4% 0%, rgba(38, 132, 255, 0.85), transparent 72%),
+        radial-gradient(55vw 70vh at 100% 6%, rgba(28, 176, 190, 0.70), transparent 72%),
+        radial-gradient(60vw 72vh at 84% 104%, rgba(108, 92, 231, 0.80), transparent 72%),
+        radial-gradient(50vw 60vh at 12% 106%, rgba(214, 84, 140, 0.52), transparent 72%),
+        var(--bg);
+}
+
+body, body.font-sans {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'Inter', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+}
+
+/* --- Floating surfaces --- */
+
+#app { padding: var(--glass-gap); gap: var(--glass-gap); }
+
+header,
+footer,
+#channel-sidebar,
+#jobs-panel,
+#rules-panel,
+#cluster-panel {
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-line);
+    box-shadow: var(--glass-shadow);
+    border-radius: 22px;
+}
+
+header { padding: 10px 14px 10px 16px; z-index: 3; }
+footer { padding: 12px 14px 10px; }
+
+.header-logo { width: 30px; height: 30px; max-width: 30px; max-height: 30px; border-radius: 8px; box-shadow: 0 2px 8px rgba(10, 92, 255, 0.4); }
+header h1 { font-size: 17px; font-weight: 650; letter-spacing: -0.02em; }
+.subtitle { color: var(--text-dim); }
+.header-right { gap: 8px; }
+
+#settings-bar,
+#pins-panel,
+#channel-bar,
+#session-bar {
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-line);
+    border-radius: 18px;
+    box-shadow: none;
+}
+
+/* Collapsed bars must not leave a border and a gap behind. */
+#settings-bar.hidden,
+#pins-panel.hidden {
+    border: none;
+    margin-top: calc(-1 * var(--glass-gap));
+}
+
+/* Hidden side panels slide out by their width plus their own margin. */
+#content-area { overflow: hidden; }
+#channel-sidebar { margin-right: var(--glass-gap); }
+#jobs-panel, #rules-panel, #cluster-panel { margin-left: var(--glass-gap); }
+#jobs-panel.hidden, #rules-panel.hidden { margin-right: calc(-1 * var(--panel-w) - var(--glass-gap)); }
+
+main#timeline { padding: 8px 10px; }
+
+/* --- Dialogs and menus --- */
+
+.agent-name-dialog,
+.session-launcher,
+.channel-ctx-menu,
+.pill-popover,
+.schedule-popover,
+.mention-menu,
+#mention-menu,
+#slash-menu {
+    background: var(--glass-bg-strong);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-line);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--glass-shadow);
+}
+
+.agent-name-dialog { border-radius: 26px; }
+
+.hg-card { background: var(--bg-header); }
+
+/* --- Controls --- */
+
+.settings-btn {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: var(--glass-line);
+    border-radius: 999px;
+    color: var(--text-muted);
+}
+.settings-btn:hover { background: rgba(255, 255, 255, 0.18); }
+.header-right > .settings-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    position: relative;
+    flex-shrink: 0;
+}
+
+.status-pill { border-radius: 999px; padding: 6px 12px; background: rgba(255, 255, 255, 0.08); border-color: var(--glass-line); }
+.status-pill.offline { opacity: 0.55; }
+.status-pill.working::after { background: #2b3247; }
+
+#input { background: var(--bg-input); border-color: var(--glass-line); border-radius: 20px; }
+#input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+button:focus-visible,
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- Chat --- */
+
+.chat-bubble,
+.message:hover .chat-bubble { background: linear-gradient(color-mix(in srgb, var(--bubble-color, var(--text-dim)) 16%, transparent) 0 0), rgba(17, 24, 48, 0.62); border-color: rgba(255, 255, 255, 0.13); }
+.message:hover .chat-bubble { border-color: rgba(255, 255, 255, 0.26); }
+.chat-bubble { border-radius: 20px; border-top-left-radius: 6px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+.message.self .chat-bubble { border-top-left-radius: 20px; border-top-right-radius: 6px; }
+
+/* --- Cluster panel --- */
+
+#cluster-panel { width: 372px; }
+.cluster-header { padding: 14px 16px; font-size: 15px; border-bottom-color: var(--glass-line); }
+.cluster-body { padding: 14px; gap: 20px; }
+.cluster-section-title { font-size: 12px; text-transform: none; letter-spacing: 0; color: var(--text-dim); }
+.cluster-leader-card,
+.cluster-node { border-radius: 16px; padding: 12px 14px; }
+.cluster-artifact,
+.cluster-link-row,
+.cluster-code-box { border-radius: 12px; padding: 9px 12px; }
+.cluster-node,
+.cluster-artifact { background: rgba(12, 18, 42, 0.34); border-color: var(--border-subtle); }
+.cluster-link-row,
+.cluster-code-box { background: var(--bg-input); }
+.cluster-leader-card { background: linear-gradient(135deg, rgba(10, 132, 255, 0.36), rgba(100, 210, 255, 0.14)); border-color: rgba(120, 190, 255, 0.40); }
+.cluster-leader-name { color: #fff; font-size: 15px; }
+.cluster-leader-sub { color: var(--text-muted); }
+.cluster-node.is-leader { border-color: rgba(120, 190, 255, 0.45); }
+.cluster-pill.leader { background: rgba(255, 214, 10, 0.16); }
+.cluster-artifact-meta { font-size: 11px; }
+#cluster-nodes-list { display: flex; flex-direction: column; gap: 8px; }
+
+.cluster-btn { border-radius: 999px; padding: 5px 12px; font-weight: 500; border-color: var(--glass-line); background: rgba(255, 255, 255, 0.10); transition: background 0.15s; }
+.cluster-btn:hover { background: rgba(255, 255, 255, 0.20); border-color: var(--glass-line); }
+.cluster-btn.primary { background: #0a76e6; border-color: transparent; color: #fff; }
+.cluster-btn.primary:hover { background: #2b93ff; }
+
+/* --- Narrow windows and accessibility --- */
+
+@media (max-width: 760px) {
+    :root { --glass-gap: 6px; }
+    header { flex-wrap: wrap; gap: 8px; }
+    .header-right { flex-wrap: wrap; }
+    #agent-status { max-width: 100%; order: 1; flex-basis: 100%; }
+    #cluster-panel:not(.hidden) { position: absolute; inset: 0; width: auto; max-width: none; margin: 0; z-index: 5; background: var(--glass-bg-strong); }
+    #content-area { position: relative; }
+    #channel-sidebar { width: 112px; min-width: 0; }
+    main#timeline { min-width: 0; padding: 6px 4px; }
+    .chat-bubble { min-width: 0; max-width: 100%; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    :root { --glass-bg: #1c2233; --glass-bg-strong: #1f2536; --glass-blur: none; }
+}
+
+.cluster-toast:empty { display: none; }
+
+/* --- Worker connection state --- */
+
+.cluster-node-state { font-size: 12px; font-weight: 500; color: var(--text-dim); }
+.cluster-node-state.working { color: var(--success); }
+.cluster-node-state.idle { color: var(--info); }
+
+/* Let long lines wrap inside a bubble instead of pushing it off a narrow window. */
+.message > * { min-width: 0; }

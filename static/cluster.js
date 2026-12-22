@@ -29,6 +29,15 @@
         return `${(n / (1024 * 1024)).toFixed(1)} MB`;
     }
 
+    function _ago(ts) {
+        const s = Math.max(0, Date.now() / 1000 - Number(ts || 0));
+        if (!ts) return '';
+        if (s < 60) return 'just now';
+        if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+        if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+        return `${Math.floor(s / 86400)} d ago`;
+    }
+
     function _toast(msg) {
         const el = document.getElementById('cluster-toast');
         if (!el) return;
@@ -194,6 +203,9 @@
                     const rolePill = n.role ? `<span class="cluster-pill">${_esc(n.role)}</span>` : '';
                     const remotePill = n.remote ? `<span class="cluster-pill remote">remote</span>` : '';
                     const leaderPill = n.is_leader ? `<span class="cluster-pill leader">&#9733; Leader</span>` : '';
+                    const state = !n.online ? 'offline' : n.busy ? 'working' : 'idle';
+                    const stateText = n.online ? (n.busy ? 'Working' : 'Idle')
+                        : `Offline${n.last_seen ? ` · seen ${_ago(n.last_seen)}` : ''}`;
                     const hwLine = [
                         n.machine ? `<strong>${_esc(n.machine)}</strong>` : '',
                         n.gpu || n.hardware ? _esc(n.gpu || n.hardware) : '',
@@ -212,6 +224,7 @@
                                 </div>
                                 ${actionBtn}
                             </div>
+                            <div class="cluster-node-state ${state}">${_esc(stateText)}</div>
                             ${hwLine || tagsLine ? `<div class="cluster-node-meta">${hwLine}${hwLine && tagsLine ? '<br>' : ''}${tagsLine}</div>` : ''}
                         </div>
                     `;
@@ -386,5 +399,10 @@
 
     document.addEventListener('DOMContentLoaded', () => {
         setTimeout(refreshCluster, 500);
+        // Working / idle / "seen 3 min ago" change without a cluster event.
+        setInterval(() => {
+            const panel = document.getElementById('cluster-panel');
+            if (panel && !panel.classList.contains('hidden') && !document.hidden) refreshCluster();
+        }, 5000);
     });
 })();

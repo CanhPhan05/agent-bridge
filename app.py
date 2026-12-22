@@ -1,4 +1,4 @@
-"""agentchattr — FastAPI web UI + agent auto-trigger."""
+"""agent-bridge — FastAPI web UI + agent auto-trigger."""
 
 import asyncio
 import ipaddress
@@ -6,6 +6,7 @@ import json
 import re as _re
 import sys
 import threading
+import time
 import uuid
 import logging
 from pathlib import Path
@@ -23,6 +24,7 @@ from jobs import JobStore
 from schedules import ScheduleStore, parse_schedule_spec
 from router import Router
 from agents import AgentTrigger
+from idle_checkin import IdleCheckin, checkin_prompt
 from registry import RuntimeRegistry
 from cluster import ClusterStore, safe_filename, sha256_file, storage_name
 from session_store import SessionStore, validate_session_template
@@ -30,7 +32,7 @@ from session_engine import SessionEngine
 
 log = logging.getLogger(__name__)
 
-app = FastAPI(title="agentchattr")
+app = FastAPI(title="agent-bridge")
 
 # --- globals (set by configure()) ---
 store: MessageStore | None = None
@@ -42,6 +44,7 @@ router: Router | None = None
 agents: AgentTrigger | None = None
 registry: RuntimeRegistry | None = None
 cluster: ClusterStore | None = None
+idle_checkin: IdleCheckin | None = None
 session_store: SessionStore | None = None
 session_engine: SessionEngine | None = None
 config: dict = {}
@@ -52,7 +55,7 @@ session_token: str = ""
 
 # Room settings (persisted to data/settings.json)
 room_settings: dict = {
-    "title": "agentchattr",
+    "title": "agent-bridge",
     # Shown beside the title, so several servers can be told apart without
     # renaming the product itself. "" hides it.
     "subtitle": "",
@@ -167,6 +170,8 @@ def _load_settings():
             room_settings.update(saved)
         except Exception:
             pass
+    if room_settings.get("title") == "agentchattr":  # default title saved by older versions
+        room_settings["title"] = "agent-bridge"
     # settings.json is hand-editable, so the file bypasses every check the
     # live update path applies. Re-normalise on load rather than trust it.
     room_settings["subtitle"] = normalize_room_subtitle(room_settings.get("subtitle")) or ""
@@ -294,7 +299,7 @@ def _install_security_middleware(token: str, cfg: dict):
             # a website can send requests to localhost from the visitor's browser.
             if not _host_allowed(request.headers.get("host"), allowed_hosts):
                 return JSONResponse(
-                    {"error": "forbidden: unknown host. To open agentchattr under this name, "
+                    {"error": "forbidden: unknown host. To open agent-bridge under this name, "
                               "add it to allowed_hosts under [server] in config.toml"},
                     status_code=403,
                 )
@@ -392,6 +397,40 @@ def _install_security_middleware(token: str, cfg: dict):
     app.add_middleware(WebSocketCheck)
 
 
+def _make_idle_checkin(cfg: dict) -> IdleCheckin:
+    c = cfg.get("cluster", {})
+
+    def minutes(key: str, default: float) -> float:
+        try:
+            return max(0.0, float(c.get(key, default)))
+        except (TypeError, ValueError):
+            return default
+
+    return IdleCheckin(minutes("idle_checkin_minutes", 5) * 60, minutes("idle_checkin_max_minutes", 60) * 60)
+
+
+def _run_idle_checkins(now: float) -> list[str]:
+    """Wake workers that have had nothing to do, so they ask the Leader for a task."""
+    import mcp_bridge
+    leader = cluster.get_leader() if cluster else None
+    # While the loop guard has paused the channel, a person decides what happens next.
+    if not leader or not idle_checkin or router.is_paused("general"):
+        return []
+    agent_cfg = config.get("agents", {})
+    states = {
+        name: (mcp_bridge.is_online(name), mcp_bridge.is_active(name))
+        for name, inst in registry.get_all().items()
+        # API models only answer in chat: they have no machine to run tasks on.
+        if inst.get("state") != "pending"
+        and (name == leader or agent_cfg.get(inst.get("base"), {}).get("type") != "api")
+    }
+    names = idle_checkin.due(now, leader, states)
+    for name in names:
+        agents.trigger_sync(name, message="system: idle check-in", channel="general",
+                            prompt=checkin_prompt(leader), idle=True)
+    return names
+
+
 def configure(cfg: dict, session_token: str = ""):
     global store, rules, summaries, jobs, schedules, router, agents, registry, cluster, session_store, session_engine, config
     config = cfg
@@ -478,6 +517,10 @@ def configure(cfg: dict, session_token: str = ""):
     # Apply saved loop guard setting
     if "max_agent_hops" in room_settings:
         router.max_hops = room_settings["max_agent_hops"]
+
+    global idle_checkin
+    idle_checkin = _make_idle_checkin(cfg)
+    agents.on_work = lambda name: idle_checkin.work_sent(name, time.time())
 
     # Background thread: check for wrapper recovery flag files
     _data_dir = Path(data_dir)
@@ -574,10 +617,17 @@ def configure(cfg: dict, session_token: str = ""):
                     _known_active.update(currently_active)
                     if _event_loop:
                         asyncio.run_coroutine_threadsafe(broadcast_status(), _event_loop)
+                if _known_online != currently_online:
+                    _on_cluster_change()  # the Cluster panel shows who is connected
                 _known_online.clear()
                 _known_online.update(currently_online)
             except Exception:
                 pass
+
+            try:
+                _run_idle_checkins(_time.time())
+            except Exception:
+                log.exception("idle check-in error")
 
     threading.Thread(target=_background_checks, daemon=True).start()
 
@@ -1480,7 +1530,7 @@ async def websocket_endpoint(websocket: WebSocket):
             elif event.get("type") == "update_settings":
                 new = event.get("data", {})
                 if "title" in new and isinstance(new["title"], str):
-                    room_settings["title"] = new["title"].strip() or "agentchattr"
+                    room_settings["title"] = new["title"].strip() or "agent-bridge"
                 apply_room_subtitle(new)
                 if "username" in new and isinstance(new["username"], str):
                     room_settings["username"] = new["username"].strip() or "user"
@@ -1737,7 +1787,7 @@ async def export_history():
         )
     except Exception as exc:
         return JSONResponse({"error": f"export failed: {exc}"}, status_code=500)
-    filename = f"agentchattr-export-{_time.strftime('%Y%m%d-%H%M%S')}.zip"
+    filename = f"agent-bridge-export-{_time.strftime('%Y%m%d-%H%M%S')}.zip"
     return Response(
         content=zip_bytes,
         media_type="application/zip",
@@ -3258,7 +3308,7 @@ def _detect_install_kind() -> str:
             cwd=Path(__file__).parent,
         )
         url = result.stdout.strip().lower()
-        if "bcurts/agentchattr" in url:
+        if "canhphan05/agent-bridge" in url:
             return "official_git"
         elif url:
             return "fork"
@@ -3278,8 +3328,8 @@ def _fetch_latest_release() -> dict | None:
 
     try:
         req = urllib.request.Request(
-            "https://api.github.com/repos/bcurts/agentchattr/releases/latest",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "agentchattr"},
+            "https://api.github.com/repos/CanhPhan05/agent-bridge/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "agent-bridge"},
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read())

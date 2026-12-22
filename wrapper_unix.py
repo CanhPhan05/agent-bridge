@@ -163,6 +163,18 @@ def _without_codex_input_animation(output: bytes) -> bytes:
     return "\n".join(lines).encode("utf-8")
 
 
+def read_screen(session_name: str) -> str | None:
+    """The text now visible in the agent's pane, or None if it cannot be read."""
+    try:
+        result = subprocess.run(
+            ["tmux", "capture-pane", "-t", _exact(session_name) + ":", "-p"],
+            capture_output=True, timeout=2,
+        )
+    except Exception:
+        return None
+    return result.stdout.decode("utf-8", "replace") if result.returncode == 0 else None
+
+
 def get_activity_checker(session_name, trigger_flag=None, *, provider=""):
     """Return a callable that detects tmux pane output by hashing content."""
     last_hash = [None]

@@ -253,6 +253,29 @@ kernel32.ReadConsoleOutputW.argtypes = [
 kernel32.ReadConsoleOutputW.restype = wintypes.BOOL
 
 
+def read_screen() -> str | None:
+    """The text now visible in this console, or None if it cannot be read."""
+    handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+    csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+    if not kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(csbi)):
+        return None
+    rect = csbi.srWindow
+    width = rect.Right - rect.Left + 1
+    height = rect.Bottom - rect.Top + 1
+    if width <= 0 or height <= 0:
+        return None
+    cells = (_CHAR_INFO * (width * height))()
+    region = _SMALL_RECT(rect.Left, rect.Top, rect.Right, rect.Bottom)
+    if not kernel32.ReadConsoleOutputW(
+        handle, cells, _COORD(width, height), _COORD(0, 0), ctypes.byref(region),
+    ):
+        return None
+    # Each cell is a 2-byte character followed by 2 bytes of colour.
+    raw = bytes(cells)
+    text = b"".join(raw[i:i + 2] for i in range(0, len(raw), 4)).decode("utf-16-le", "replace")
+    return "\n".join(text[i:i + width] for i in range(0, len(text), width))
+
+
 def get_activity_checker(pid_holder, agent_name="unknown", trigger_flag=None):
     """Return a callable that detects agent activity by diffing visible characters.
 

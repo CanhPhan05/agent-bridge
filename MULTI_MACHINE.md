@@ -89,6 +89,29 @@ sh macos-linux/join_worker.sh claude http://100.64.0.10:8300 "<JOIN_TOKEN>" gpu-
    - When the Leader wakes up, its prompt includes the list of worker machines and each one's GPU/hardware; workers know who the Leader is and report back to it.
 4. To change the Leader, click **`Make Leader`** on another machine. It switches at once, with no restart.
 
+### Staying connected
+
+- A worker sends a heartbeat every 5 seconds and keeps trying for as long as it runs. After a network drop, a sleeping laptop or a Hub restart it reconnects under the same name, with no action needed.
+- If the Hub is not reachable when a worker starts, the worker waits and retries (every 2 to 30 seconds). A wrong Join Token stops it at once.
+- The panel shows each machine as **Working**, **Idle** or **Offline · seen 3 min ago**.
+
+### Idle workers ask for work
+
+When a worker has had nothing to do for 5 minutes, the Hub wakes it. It finishes anything still open, then asks the Leader for its next task in `#general`. If there is no work, the wait doubles each time (5, 10, 20... up to 60 minutes) to save tokens, and goes back to 5 minutes once it gets work. Change this in `config.toml` on the Hub (`0` turns it off):
+
+```toml
+[cluster]
+idle_checkin_minutes = 5
+idle_checkin_max_minutes = 60
+```
+
+No check-in is sent when:
+- no Leader is chosen, or the Leader is offline;
+- the worker's terminal shows a question, such as a permission prompt, so nothing is ever answered by accident;
+- the **Loop guard** has paused the channel. By default it pauses after 4 agent-to-agent messages, until a person writes a message or types `/continue`. For long unattended runs, raise **Loop guard** in Settings (`0` = off, which also removes the protection against agents talking in circles and spending tokens).
+
+Update both the Hub and the worker machines to use this.
+
 ---
 
 ## Step 4: Send data and large files (datasets, weights, test logs) between machines

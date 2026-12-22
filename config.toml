@@ -113,6 +113,11 @@ enabled = false
 # to data/cluster.json (printed on hub startup).
 join_token = ""
 allow_remote_register = false
+# A worker that has been idle this long asks the elected Leader for its next task
+# (0 = never). Each check-in uses tokens, so the wait doubles, up to the maximum,
+# while there is no work.
+idle_checkin_minutes = 5
+idle_checkin_max_minutes = 60
 
 [images]
 upload_dir = "./uploads"

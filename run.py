@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 def _parse_args():
     parser = argparse.ArgumentParser(
-        description="Start agentchattr (web UI + MCP server).",
+        description="Start agent-bridge (web UI + MCP server).",
         epilog="Flags override config.toml for this invocation. The same flags "
                "are also accepted by wrapper.py and wrapper_api.py so a launcher "
                "can isolate per-project instances by passing matching values to "
@@ -181,7 +181,7 @@ def main():
     display_host = lan_ips[0] if (host in ("0.0.0.0", "::") and lan_ips) else host
     join_token = cluster.get_join_token() if cluster else ""
 
-    print(f"\n  agentchattr (Multi-Machine GPU Hub)")
+    print(f"\n  agent-bridge (Multi-Machine GPU Hub)")
     print(f"  Web UI (local):  http://127.0.0.1:{port}")
     if is_network_host:
         for ip in lan_ips:

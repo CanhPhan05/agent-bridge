@@ -483,6 +483,47 @@ def _register_instance(
         return json.loads(reg_resp.read())
 
 
+def _register_when_hub_is_up(register_fn, *, wait: bool, sleep=time.sleep) -> dict:
+    """Register, waiting for a remote hub that is not reachable yet (still booting, network down).
+
+    A refusal such as a wrong join token is final: retrying would never help.
+    """
+    import urllib.error
+    delay = 2
+    while True:
+        try:
+            return register_fn()
+        except urllib.error.HTTPError as exc:
+            if not wait or exc.code < 500:
+                raise
+            reason = exc
+        except (OSError, ValueError) as exc:  # URLError and timeouts are OSErrors
+            if not wait:
+                raise
+            reason = exc
+        print(f"  Hub not reachable ({reason}). Trying again in {delay}s... (Ctrl+C to stop)")
+        sleep(delay)
+        delay = min(delay * 2, 30)
+
+
+# An agent sitting at one of these is quiet but not idle. Text typed now, with Enter
+# after it, could answer the question.
+_WAITING_RE = re.compile(
+    r"do you want to|would you like to|do you trust|allow (this|once|always|command|execution)|"
+    r"esc to cancel|enter to (confirm|select|submit)|waiting for (confirmation|approval)|"
+    r"[\[(]y(es)?/no?[\])]|[❯›>]\s*1[.)]",
+    re.IGNORECASE,
+)
+
+
+def _can_take_checkin(screen: str | None) -> bool:
+    """False if the terminal shows a question, or cannot be read at all."""
+    if not screen or not screen.strip():
+        return False
+    lines = [line for line in screen.splitlines() if line.strip()]
+    return not _WAITING_RE.search("\n".join(lines[-25:]))
+
+
 def _auth_headers(token: str, *, include_json: bool = False) -> dict[str, str]:
     headers = {"Authorization": f"Bearer {token}"}
     if include_json:
@@ -592,7 +633,8 @@ def _fetch_cluster_leader_hint(hub_url: str, agent_name: str, token: str) -> str
             ]
             wstr = ", ".join(workers) if workers else "none yet"
             return (f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
-                    f"Delegate work via @mentions and collect results. Workers: {wstr}.")
+                    f"Delegate work via @mentions and collect results. When a worker asks for work, give it one "
+                    f"concrete task by @mention; if there is none, do not reply. Workers: {wstr}.")
         linfo = next((n for n in snap.get("nodes", []) if n.get("name") == leader), {})
         return (f"CLUSTER WORKER: @{leader} ({linfo.get('machine') or 'hub'}) is the elected LEADER. "
                 f"Run tasks for your machine/hardware and report results back to @{leader}.")
@@ -639,7 +681,7 @@ def _one_line(text: str) -> str:
 def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = False, trigger_flag=None,
                    server_port: int = 8300, hub_url: str = "", remote_mode: bool = False,
                    agent_name: str = "", get_token_fn=None,
-                   refresh_interval: int = 10, start_delay: float = 0):
+                   refresh_interval: int = 10, start_delay: float = 0, read_screen_fn=None):
     """Poll queue file (or hub HTTP endpoint in remote mode) and inject an MCP read task."""
     base_url = hub_url.rstrip("/") if hub_url else f"http://127.0.0.1:{server_port}"
     first_mention = True
@@ -656,6 +698,11 @@ def _queue_watcher(get_identity_fn, inject_fn, *, is_multi_instance: bool = Fals
                 notes, leader_hint = _fetch_remote_triggers(base_url, current_name, _token)
             else:
                 notes = take_notes(queue_file)
+            if any(note.get("idle") for note in notes):
+                # Real work makes the check-in pointless; an open question makes it unsafe.
+                work = [note for note in notes if not note.get("idle")]
+                if work or not _can_take_checkin(read_screen_fn() if read_screen_fn else None):
+                    notes = work
             prompts = _prompts_for(notes)
             if prompts:
                 # Signal activity BEFORE injecting — covers the thinking phase
@@ -780,12 +827,14 @@ def main():
     }
 
     try:
-        registration = _register_instance(
+        registration = _register_when_hub_is_up(lambda: _register_instance(
             hub_url, agent, args.label,
             join_token=join_token,
             node_meta=node_meta,
             role=args.role.strip(),
-        )
+        ), wait=is_remote)
+    except KeyboardInterrupt:
+        sys.exit(1)
     except Exception as exc:
         print(f"  Registration failed against {hub_url} ({exc}).")
         print("  Check that the hub is running and --join-token matches (for remote hubs).")
@@ -977,6 +1026,7 @@ def main():
     threading.Thread(target=_heartbeat, daemon=True).start()
 
     _watcher_inject_fn = None
+    _screen_reader = [None]  # set once the terminal backend is loaded
     _watcher_thread = None
     _is_multi_instance = registration.get("slot", 1) > 1
     _trigger_flag = [False]  # shared: queue watcher sets True, activity checker reads
@@ -992,6 +1042,7 @@ def main():
                     "server_port": server_port, "hub_url": hub_url, "remote_mode": is_remote,
                     "agent_name": assigned_name,
                     "get_token_fn": get_token, "refresh_interval": _refresh_interval,
+                    "read_screen_fn": lambda: _screen_reader[0]() if _screen_reader[0] else None,
                     "start_delay": CLI_START_TIME},
             daemon=True,
         )
@@ -1008,7 +1059,8 @@ def main():
                     kwargs={"is_multi_instance": _is_multi_instance, "trigger_flag": _trigger_flag,
                             "server_port": server_port, "hub_url": hub_url, "remote_mode": is_remote,
                             "agent_name": assigned_name,
-                            "get_token_fn": get_token, "refresh_interval": _refresh_interval},
+                            "get_token_fn": get_token, "refresh_interval": _refresh_interval,
+                            "read_screen_fn": lambda: _screen_reader[0]() if _screen_reader[0] else None},
                     daemon=True,
                 )
                 _watcher_thread.start()
@@ -1065,14 +1117,17 @@ def main():
     _agent_pid = [None]
 
     if sys.platform == "win32":
-        from wrapper_windows import get_activity_checker, run_agent
+        from wrapper_windows import get_activity_checker, read_screen, run_agent
+
+        _screen_reader[0] = read_screen
 
         _set_activity_checker(get_activity_checker(_agent_pid, agent_name=assigned_name, trigger_flag=_trigger_flag))
     else:
-        from wrapper_unix import get_activity_checker, run_agent
+        from wrapper_unix import get_activity_checker, read_screen, run_agent
 
         unix_session_name = _build_tmux_session_name(
             assigned_name, os.environ.get("AGENTCHATTR_REPO_SLUG", ""))
+        _screen_reader[0] = lambda: read_screen(unix_session_name)
         _set_activity_checker(get_activity_checker(
             unix_session_name, trigger_flag=_trigger_flag,
             provider=_provider_from_command(command),

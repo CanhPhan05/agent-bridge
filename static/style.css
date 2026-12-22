@@ -1,4 +1,4 @@
-/* agentchattr — dark theme / design tokens */
+/* agent-bridge — dark theme / design tokens */
 
 :root {
     /* --- Surfaces --- */
@@ -25,8 +25,8 @@
 
     /* --- Semantic colors --- */
     --accent: #7c3aed;
-    --accent-soft: rgba(124, 58, 237, 0.15);
-    --accent-hover: rgba(124, 58, 237, 0.2);
+    --accent-soft: rgba(10, 132, 255, 0.15);
+    --accent-hover: rgba(10, 132, 255, 0.2);
     --user-color: #a78bfa;
     --system-color: #555570;
 
@@ -184,37 +184,6 @@ header h1 {
     line-height: 1;
 }
 
-.discord-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 3px 10px 3px 8px;
-    margin-top: 3px;
-    border-radius: var(--radius-xl);
-    background: var(--white-08);
-    color: var(--text-dim);
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1;
-    text-decoration: none;
-    opacity: 0;
-    transform: translateX(-6px);
-    transition: opacity 0.2s, transform 0.2s, background 0.15s, color 0.15s;
-    pointer-events: none;
-    white-space: nowrap;
-}
-
-.header-left:hover .discord-pill {
-    opacity: 1;
-    transform: translateX(0);
-    pointer-events: auto;
-}
-
-.discord-pill:hover {
-    background: rgba(88, 101, 242, 0.25);
-    color: #7289da;
-}
-
 .subtitle {
     font-size: 12px;
     font-weight: 500;
@@ -353,7 +322,7 @@ header h1 {
 .settings-btn.active {
     color: var(--text);
     border-color: var(--accent);
-    background: rgba(124, 58, 237, 0.12);
+    background: rgba(10, 132, 255, 0.12);
 }
 
 /* --- Shared close / dismiss button --- */
@@ -569,34 +538,6 @@ header h1 {
     min-width: 0;
     overflow: hidden;
     container-type: inline-size;
-}
-/* Collapse support label to heart-only when the right column gets tight */
-@container (max-width: 170px) {
-    .support-label { display: none; }
-    .channel-support { padding: 3px 6px; }
-}
-
-.channel-support {
-    color: #f472b6;
-    font-size: 11px;
-    font-weight: 600;
-    text-decoration: none;
-    white-space: nowrap;
-    padding: 3px 10px;
-    border: 1px solid rgba(244, 114, 182, 0.35);
-    border-radius: 10px;
-    background: rgba(244, 114, 182, 0.06);
-    transition: background 0.15s, box-shadow 0.15s;
-    white-space: nowrap;
-    flex-shrink: 0;
-}
-
-
-.channel-support.compact { padding: 3px 6px; }
-
-.channel-support:hover {
-    background: rgba(244, 114, 182, 0.14);
-    box-shadow: 0 0 8px rgba(244, 114, 182, 0.15);
 }
 
 /* Update available pill */
@@ -1497,7 +1438,7 @@ main#timeline {
 .msg-hashtag {
     color: var(--accent);
     font-weight: 500;
-    background: rgba(124, 58, 237, 0.1);
+    background: rgba(10, 132, 255, 0.1);
     padding: 1px 4px;
     border-radius: 3px;
     cursor: default;
@@ -1558,7 +1499,7 @@ main#timeline {
     pointer-events: none;
 }
 
-/* --- Channel sidebar (Discord/Slack-style) --- */
+/* --- Channel sidebar (vertical list) --- */
 
 #channel-sidebar {
     position: relative;
@@ -1741,7 +1682,7 @@ main#timeline {
 }
 
 /* When the sidebar is on, hide the top channel bar entirely —
-   support link + update pill get relocated into #channel-sidebar-top. */
+   the update pill gets relocated into #channel-sidebar-top. */
 body.channels-in-sidebar #channel-bar {
     display: none;
 }
@@ -1754,21 +1695,6 @@ body.channels-in-sidebar #channel-bar {
 }
 #channel-sidebar-top:empty {
     display: none;
-}
-#channel-sidebar-top .channel-support {
-    justify-content: center;
-    width: 100%;
-    padding: 6px 10px;
-    font-size: 12px;
-    max-width: 100%;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-}
-#channel-sidebar-top .channel-support .support-label {
-    display: inline;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
 #channel-sidebar-top .update-pill {
     width: 100%;
@@ -1838,7 +1764,7 @@ body.channels-in-sidebar #channel-bar {
     border-radius: var(--radius-sm);
     cursor: pointer;
     border: 1px solid var(--accent);
-    background: rgba(124, 58, 237, 0.1);
+    background: rgba(10, 132, 255, 0.1);
     color: var(--accent);
     transition: background 0.15s, color 0.15s;
 }
@@ -2349,8 +2275,8 @@ body.channels-in-sidebar #channel-bar {
 .proposal-card {
     max-width: 690px;
     width: 100%;
-    background: rgba(124, 58, 237, 0.06);
-    border: 1px solid rgba(124, 58, 237, 0.15);
+    background: rgba(10, 132, 255, 0.06);
+    border: 1px solid rgba(10, 132, 255, 0.15);
     border-radius: var(--radius-lg);
     padding: 12px 16px;
 }
@@ -2431,7 +2357,7 @@ body.channels-in-sidebar #channel-bar {
     cursor: pointer;
     transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
-.proposal-request-changes:hover { color: var(--accent); background: rgba(124, 58, 237, 0.08); }
+.proposal-request-changes:hover { color: var(--accent); background: rgba(10, 132, 255, 0.08); }
 
 .proposal-dismiss {
     background: none;
@@ -4080,26 +4006,26 @@ a.file-attachment:hover { border-color: var(--accent); }
     overflow: visible;
 }
 .hg-svg-layer line {
-    stroke: rgba(124, 58, 237, 0.35);
+    stroke: rgba(10, 132, 255, 0.35);
     stroke-width: 1;
     fill: none;
 }
 .hg-svg-layer circle.hg-arrow-dot {
-    fill: rgba(124, 58, 237, 0.5);
+    fill: rgba(10, 132, 255, 0.5);
 }
 
 /* Spotlight rings on anchor elements (anchored mode only) */
 .hg-spotlight {
     position: fixed;
     z-index: 10000;
-    border: 1.5px solid rgba(124, 58, 237, 0.5);
+    border: 1.5px solid rgba(10, 132, 255, 0.5);
     border-radius: 8px;
     pointer-events: none;
     animation: hgSpotPulse 2s ease-in-out infinite;
 }
 @keyframes hgSpotPulse {
-    0%, 100% { border-color: rgba(124, 58, 237, 0.5); }
-    50% { border-color: rgba(124, 58, 237, 0.8); }
+    0%, 100% { border-color: rgba(10, 132, 255, 0.5); }
+    50% { border-color: rgba(10, 132, 255, 0.8); }
 }
 
 /* --- Rows (anchored desktop mode) --- */
@@ -4332,8 +4258,8 @@ a.file-attachment:hover { border-color: var(--accent); }
     top: 8px;
     right: 10px;
     padding: 2px 8px;
-    background: rgba(124, 58, 237, 0.1);
-    border: 1px solid rgba(124, 58, 237, 0.5);
+    background: rgba(10, 132, 255, 0.1);
+    border: 1px solid rgba(10, 132, 255, 0.5);
     border-radius: 4px;
     font-size: 10px;
     color: rgba(167, 139, 250, 0.9);
@@ -4342,8 +4268,8 @@ a.file-attachment:hover { border-color: var(--accent); }
     animation: hgPillPulse 2.5s ease-in-out infinite;
 }
 @keyframes hgPillPulse {
-    0%, 100% { border-color: rgba(124, 58, 237, 0.5); }
-    50% { border-color: rgba(124, 58, 237, 0.9); box-shadow: 0 0 8px rgba(124, 58, 237, 0.15); }
+    0%, 100% { border-color: rgba(10, 132, 255, 0.5); }
+    50% { border-color: rgba(10, 132, 255, 0.9); box-shadow: 0 0 8px rgba(10, 132, 255, 0.15); }
 }
 
 /* --- Panel mockups (Jobs, Rules) --- */
@@ -4497,8 +4423,8 @@ a.file-attachment:hover { border-color: var(--accent); }
 .hg-custom-session {
     margin-top: 8px;
     padding: 8px 12px;
-    background: var(--accent-soft, rgba(124, 58, 237, 0.15));
-    border: 1px solid rgba(124, 58, 237, 0.25);
+    background: var(--accent-soft, rgba(10, 132, 255, 0.15));
+    border: 1px solid rgba(10, 132, 255, 0.25);
     border-radius: 8px;
     font-size: 11px;
     line-height: 1.5;

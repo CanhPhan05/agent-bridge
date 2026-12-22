@@ -54,6 +54,7 @@ class AgentTrigger:
     def __init__(self, registry, data_dir: str = "./data"):
         self._registry = registry
         self._data_dir = Path(data_dir)
+        self.on_work = None  # called with the name of an agent woken for anything but an idle check-in
 
     def is_available(self, name: str) -> bool:
         return self._registry.is_registered(name)
@@ -97,6 +98,10 @@ class AgentTrigger:
                 entry["raw"] = True  # typed exactly as it is: no role, rules or hints added
         if job_id is not None:
             entry["job_id"] = job_id
+        if kwargs.get("idle"):
+            entry["idle"] = True  # the wrapper drops it if the agent is waiting on a question
+        elif self.on_work:
+            self.on_work(agent_name)
 
         with open(queue_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
@@ -123,6 +128,10 @@ class AgentTrigger:
                 entry["raw"] = True  # typed exactly as it is: no role, rules or hints added
         if job_id is not None:
             entry["job_id"] = job_id
+        if kwargs.get("idle"):
+            entry["idle"] = True  # the wrapper drops it if the agent is waiting on a question
+        elif self.on_work:
+            self.on_work(agent_name)
 
         with open(queue_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
