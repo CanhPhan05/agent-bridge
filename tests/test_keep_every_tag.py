@@ -51,6 +51,17 @@ class NoteTests(unittest.TestCase):
         self.assertEqual([prompts[0], prompts[2]], ["Your turn", "Daily summary"])
         self.assertIn("read #dev", prompts[1])
 
+    def test_queue_retries_open_or_rotate_but_not_the_write(self):
+        from unittest.mock import Mock
+        operation = Mock(side_effect=[PermissionError(), "ok"])
+        with patch.object(agents.os, "name", "nt"), patch.object(agents.time, "sleep"):
+            self.assertEqual(agents._queue_io(operation), "ok")
+            self.assertEqual(operation.call_count, 2)
+            refused = Mock(side_effect=PermissionError())
+            with self.assertRaises(PermissionError):
+                agents._queue_io(refused)
+            self.assertEqual(refused.call_count, 8)
+
     def test_nothing_is_lost_while_the_notes_are_being_read(self):
         total, got, stop = 400, [], threading.Event()
 

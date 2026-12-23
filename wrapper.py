@@ -483,6 +483,19 @@ def _register_instance(
         return json.loads(reg_resp.read())
 
 
+def _lost_session(exc, remote, join_token):
+    """Older hubs intercept stale bearer tokens in middleware before the 409 handler."""
+    if exc.code == 409:
+        return not remote or bool(join_token)
+    if exc.code != 403 or not remote or not join_token:
+        return False
+    try:
+        return json.loads(exc.read(1024)).get("error") == (
+            "forbidden: valid agent Bearer token required for remote access")
+    except (ValueError, AttributeError, OSError):
+        return False
+
+
 def _register_when_hub_is_up(register_fn, *, wait: bool, sleep=time.sleep) -> dict:
     """Register, waiting for a remote hub that is not reachable yet (still booting, network down).
 
@@ -624,20 +637,23 @@ def _fetch_cluster_leader_hint(hub_url: str, agent_name: str, token: str) -> str
         with urllib.request.urlopen(req, timeout=3) as resp:
             snap = json.loads(resp.read())
         leader = snap.get("leader")
+        live = [n for n in snap.get("nodes", []) if n.get("registered") and n.get("online")]
+        if leader and not any(n["name"] == leader for n in live):
+            return "Leader disconnected. Keep the bridge running and wait for reconnection."
         if not leader:
             return ""
         if agent_name == leader:
             workers = [
                 f"@{n['name']} [{n.get('machine') or 'local'}: {n.get('gpu') or n.get('hardware') or 'hw?'}]"
-                for n in snap.get("nodes", []) if n.get("name") != leader
+                for n in live if n.get("name") != leader
             ]
             wstr = ", ".join(workers) if workers else "none yet"
-            return (f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
+            return (f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. Keep the bridge running, verify ACKs and queue independent follow-ups. "
                     f"Delegate work via @mentions and collect results. When a worker asks for work, give it one "
                     f"concrete task by @mention; if there is none, do not reply. Workers: {wstr}.")
         linfo = next((n for n in snap.get("nodes", []) if n.get("name") == leader), {})
         return (f"CLUSTER WORKER: @{leader} ({linfo.get('machine') or 'hub'}) is the elected LEADER. "
-                f"Run tasks for your machine/hardware and report results back to @{leader}.")
+                f"Keep the bridge running. ACK tasks, report blockers and verified results to @{leader}, then request more work. Use python on AGENTCHATTR_SCRATCH_TOOL with create for disposable work only. After verifying outputs elsewhere, run finish with the returned folder ID.")
     except Exception:
         return ""
 
@@ -943,6 +959,7 @@ def main():
 
     strip_vars = {"CLAUDECODE"} | set(agent_cfg.get("strip_env", []))
     env = {k: v for k, v in os.environ.items() if k not in strip_vars}
+    env["AGENTCHATTR_SCRATCH_TOOL"] = str(ROOT / "worker_scratch.py")
     # Expose hub/identity env vars so agents can run `python artifact_cli.py push/pull`
     # to stream large datasets/checkpoints/logs over LAN with automatic SHA-256 verification.
     env["AGENTCHATTR_HUB_URL"] = hub_url
@@ -1005,7 +1022,7 @@ def main():
                 if server_name != current_name:
                     set_runtime_identity(server_name)
             except urllib.error.HTTPError as exc:
-                if exc.code == 409:
+                if _lost_session(exc, is_remote, join_token):
                     try:
                         replacement = _register_instance(
                             hub_url, agent, args.label,
@@ -1024,6 +1041,10 @@ def main():
             time.sleep(5)
 
     threading.Thread(target=_heartbeat, daemon=True).start()
+
+    # Keep disk I/O off the heartbeat thread, even on slow or full drives.
+    from worker_scratch import maintain
+    threading.Thread(target=maintain, daemon=True, name="scratch-cleanup").start()
 
     _watcher_inject_fn = None
     _screen_reader = [None]  # set once the terminal backend is loaded

@@ -29,6 +29,8 @@ from store import MessageStore
 
 
 class FakeRequest:
+    client = None
+
     def __init__(self, headers=None, body=None):
         self.headers = headers or {}
         self._body = body

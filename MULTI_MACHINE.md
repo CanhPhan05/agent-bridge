@@ -10,6 +10,21 @@
 
 ---
 
+## Connected workers
+
+Keep one wrapper per working AI session. Leave the wrapper running, including while waiting for tasks.
+The Hub lists registered, live agents only. A named or remote machine needs a current wrapper heartbeat
+(default every five seconds). After ten seconds without presence the agent disappears from the live roster,
+mentions picker and delegation hints. The next valid heartbeat restores the display. An offline leader
+is not a worker and its absence does not elect a replacement. Check the live nodes before assigning work.
+
+The leader assigns a scoped task by @mention, checks the ACK and result, and queues independent follow-up work.
+Workers acknowledge, report blockers or completion with evidence, then ask for the next task. A heartbeat
+only proves connectivity. A human or agent must still verify that a job is progressing.
+For CLI workers, minimize the terminal and use the Hub chat to send @mentions. Closing the terminal stops
+the wrapper. A chat window alone does not run a CLI worker. Use the terminal for interactive approvals.
+Update the Hub first, then restart workers one at a time between tasks. Do not run duplicate sessions.
+
 ## Architecture
 
 ```text
@@ -91,7 +106,7 @@ sh macos-linux/join_worker.sh claude http://100.64.0.10:8300 "<JOIN_TOKEN>" gpu-
 
 ### Staying connected
 
-- A worker sends a heartbeat every 5 seconds and keeps trying for as long as it runs. After a network drop, a sleeping laptop or a Hub restart it reconnects under the same name, with no action needed.
+- A worker sends a heartbeat every 5 seconds and keeps trying for as long as it runs. After a network drop, a sleeping laptop or a Hub restart it resumes its identity if the slot is still available. After slot reuse the wrapper uses its configured join credential to request a fresh identity. A missing or revoked credential requires operator action. Keep the wrapper running; custom listeners must implement their own retries.
 - If the Hub is not reachable when a worker starts, the worker waits and retries (every 2 to 30 seconds). A wrong Join Token stops it at once.
 - The panel shows each machine as **Working**, **Idle** or **Offline · seen 3 min ago**.
 
@@ -178,3 +193,20 @@ Notes:
 - Approving or rejecting a push request (`/api/push-requests/{id}/approve|reject`) only works with the browser session token. Only the current Leader can take and push an approved request, and each request is applied once.
 - Only the Leader machine holds git credentials; prefer a deploy key or a fine-grained token that can write to this one repository only.
 - Registration from another machine (`POST /api/register`) is rejected with `403` when `X-Join-Token` is missing or wrong.
+
+
+### Disposable workspaces
+
+Use the wrapper's AGENTCHATTR_SCRATCH_TOOL environment variable or run these commands from the bridge directory:
+
+    python worker_scratch.py create
+    python worker_scratch.py finish <32-character-folder-id>
+    python worker_scratch.py sweep
+
+Create prints a new directory under ~/.agent-bridge-scratch. Put only reproducible temporary files there.
+Close all writers and verify required outputs and logs elsewhere before finish. Finish renames this directory
+immediately. The wrapper sweeps finished directories at startup and hourly after a 24-hour grace period.
+The manual sweep respects the same grace period. Unfinished work survives crashes and disconnects.
+No project, shared artifact, chat history or system temp directory is selected by age. Do not put links
+or mounts inside scratch directories. Locked files are retried on the next pass. Custom clients that do
+not run wrapper.py need their own periodic sweep. Existing files outside this area are untouched.

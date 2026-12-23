@@ -32,7 +32,10 @@ class PageWriterTests(unittest.IsolatedAsyncioTestCase):
         app._attach_page_writer(ws)
         for i in range(50):
             await ws.send_text(str(i))
-        await asyncio.sleep(0.2)
+        async def drained():
+            while len(ws.sent) < 50:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(drained(), 3)
         self.assertEqual(ws.sent, [str(i) for i in range(50)])
 
     async def test_a_slow_page_does_not_hold_up_a_broadcast_to_others(self):

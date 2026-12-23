@@ -95,9 +95,17 @@ class FileAttachmentTests(unittest.TestCase):
         self.assertEqual(one['name'], 'report.pdf')
         self.assertNotEqual(one['url'], two['url'])
         self.assertEqual(self.client.get(one['url'], headers=self.headers).content, b'first')
+
+    def test_symlink_cannot_serve_outside_uploads(self):
+        self.uploads.mkdir(exist_ok=True)
         outside = self.root / 'private.pdf'
         outside.write_bytes(b'secret')
-        (self.uploads / 'link.pdf').symlink_to(outside)
+        try:
+            (self.uploads / 'link.pdf').symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                self.skipTest('Windows account cannot create symlinks')
+            raise
         self.assertEqual(self.client.get('/uploads/link.pdf', headers=self.headers).status_code, 400)
 
     def test_browser_display_name_preserves_quotes_and_unicode(self):

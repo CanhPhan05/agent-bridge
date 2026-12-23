@@ -304,6 +304,12 @@ class ClusterStore:
         self._notify()
         return dict(node)
 
+    def has_heartbeat(self, name: str, now: float, timeout: float) -> bool:
+        """Named machines must keep their wrapper alive. Local MCP-only agents use MCP presence."""
+        with self._lock:
+            node = self._nodes.get(name)
+            return not node or not (node.get("machine") or node.get("remote")) or now - node.get("last_seen", 0) < timeout
+
     def touch_node(self, agent_name: str, host: str = ""):
         changed = False
         with self._lock:
@@ -370,13 +376,17 @@ class ClusterStore:
             self._notify()
         return prev, target
 
-    def leader_hint_for(self, agent_name: str) -> str:
+    def leader_hint_for(self, agent_name: str, connected: set[str] | None = None) -> str:
         """Compact steering string injected into an agent's wake prompt."""
         with self._lock:
             leader = self._leader
             nodes = {k: dict(v) for k, v in self._nodes.items()}
         if not leader:
             return ""
+        if connected is not None:
+            nodes = {k: v for k, v in nodes.items() if k in connected}
+            if leader not in connected:
+                return "Leader disconnected. Keep the bridge running, finish authorized work and wait for reconnection."
         if agent_name == leader:
             workers = []
             for n, info in sorted(nodes.items()):
@@ -387,7 +397,7 @@ class ClusterStore:
                 workers.append(f"@{n} [{mach}: {hw}]")
             worker_str = ", ".join(workers) if workers else "none connected yet"
             return (
-                f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
+                f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. Keep the bridge running, verify ACKs and queue independent follow-ups. "
                 f"Coordinate tasks, delegate hardware/GPU work via @mentions, and collect results. "
                 f"When a worker asks for work, give it one concrete task by @mention; if there is none, do not reply. "
                 f"Workers: {worker_str}. Use chat_cluster(action='status') for live details."
@@ -396,7 +406,7 @@ class ClusterStore:
         lmach = linfo.get("machine") or "hub"
         return (
             f"CLUSTER WORKER: @{leader} ({lmach}) is the elected LEADER. "
-            f"Execute tasks assigned to your machine/hardware and report results (plus artifacts/logs) back to @{leader}."
+            f"Keep the bridge running. ACK assignments, report progress, blockers and verified results to @{leader}, then request the next task. Never share secrets."
         )
 
     # --- Artifacts ---
@@ -592,7 +602,8 @@ class ClusterStore:
             join_token = self._join_token
 
         all_instances = registry.get_all() if registry else {}
-        names = sorted(set(nodes_copy.keys()) | set(all_instances.keys()))
+        # Persisted metadata alone does not prove a live connection.
+        names = sorted(name for name in all_instances if online_checker and online_checker(name))
         nodes_list: list[dict[str, Any]] = []
         for name in names:
             inst = all_instances.get(name, {})
@@ -602,7 +613,7 @@ class ClusterStore:
                 "label": inst.get("label", name),
                 "color": inst.get("color", "#888"),
                 "base": inst.get("base", name.split("-")[0]),
-                "online": bool(online_checker(name)) if online_checker else False,
+                "online": True,
                 "busy": bool(active_checker(name)) if active_checker else False,
                 "role": roles_getter(name) if roles_getter else "",
                 "is_leader": name == leader,
@@ -614,7 +625,7 @@ class ClusterStore:
                 "remote": bool(meta.get("remote", False)),
                 "notes": meta.get("notes", ""),
                 "last_seen": meta.get("last_seen", 0),
-                "registered": name in all_instances,
+                "registered": True,
             })
 
         # Leader first, then online, then alphabetical

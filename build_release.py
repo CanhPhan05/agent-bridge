@@ -25,6 +25,7 @@ INCLUDE_FILES = [
     "artifact_cli.py",
     "cluster.py",
     "idle_checkin.py",
+    "worker_scratch.py",
     "registry.py",
     "router.py",
     "rules.py",
