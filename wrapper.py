@@ -25,6 +25,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from agents import move_notes, take_notes
@@ -460,11 +461,15 @@ def _register_instance(
     join_token: str = "",
     node_meta: dict | None = None,
     role: str = "",
+    session_token: str = "",
+    launch: str = "",
 ) -> dict:
+    """session_token: of this machine's worker that ended without closing (SessionFile); the hub goes on with that session.
+    launch: one id per start of the wrapper, so that a repeated request does not make a second session."""
     import urllib.request
 
     base_url = f"http://127.0.0.1:{server_url}" if isinstance(server_url, int) else str(server_url).rstrip("/")
-    payload: dict = {"base": base, "label": label}
+    payload: dict = {"base": base, "label": label, "launch": launch}
     if node_meta:
         payload.update(node_meta)
     if role:
@@ -473,6 +478,8 @@ def _register_instance(
     headers = {"Content-Type": "application/json"}
     if join_token:
         headers["X-Join-Token"] = join_token
+    if session_token:
+        headers["Authorization"] = f"Bearer {session_token}"
     reg_req = urllib.request.Request(
         f"{base_url}/api/register",
         method="POST",
@@ -481,6 +488,72 @@ def _register_instance(
     )
     with urllib.request.urlopen(reg_req, timeout=8) as reg_resp:
         return json.loads(reg_resp.read())
+
+
+class SessionFile:
+    """Remembers a worker's session, so that a worker whose window was closed or that crashed goes on under its name when it
+    is started again. The running worker holds a lock on the file, which the system frees however the worker ends."""
+
+    def __init__(self, folder: Path, agent: str, hub_url: str, label: str | None):
+        self.agent, self.hub, self.label, self.token, self._file = agent, hub_url, label or "", "", None
+        paths = [folder / f"worker_session_{agent}_{n}.json" for n in range(1, 200)]
+        for path in sorted(paths, key=lambda p: not p.exists()):    # sessions there are first, then new files
+            try:
+                if self._try(path):
+                    return
+            except OSError:
+                pass    # another program's file, or no right to it
+
+    def _try(self, path: Path) -> bool:
+        """Take the file if no running worker holds it and it is this worker's, or new."""
+        if path.exists():
+            with open(path, encoding="utf-8", errors="replace") as file:
+                if not self._is_ours(self._read(file)):
+                    return False
+        file = open(path, "a+", encoding="utf-8", errors="replace")
+        data = self._read(file) if self._lock(file) else None
+        if data is None or (data and not self._is_ours(data)):      # taken in the meantime
+            file.close()
+            return False
+        self._file, self.token = file, data.get("token", "")
+        return True
+
+    def _is_ours(self, data: dict) -> bool:
+        return (data.get("agent"), data.get("hub"), data.get("label")) == (self.agent, self.hub, self.label)
+
+    @staticmethod
+    def _read(file) -> dict:
+        try:
+            file.seek(0)
+            data = json.loads(file.read())
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    @staticmethod
+    def _lock(file) -> bool:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                file.seek(1 << 20)      # a byte past the text: others can still read it
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def save(self, token: str):
+        if self._file is None:
+            return
+        try:
+            self._file.seek(0)
+            self._file.truncate()
+            self._file.write(json.dumps({"agent": self.agent, "hub": self.hub, "label": self.label, "token": token}))
+            self._file.flush()
+        except OSError:
+            pass
 
 
 def _register_when_hub_is_up(register_fn, *, wait: bool, sleep=time.sleep) -> dict:
@@ -826,12 +899,16 @@ def main():
         "tags": [t.strip() for t in (args.tags or "").split(",") if t.strip()],
     }
 
+    session_file = SessionFile(data_dir, agent, hub_url, args.label)
+    launch = uuid.uuid4().hex
     try:
         registration = _register_when_hub_is_up(lambda: _register_instance(
             hub_url, agent, args.label,
             join_token=join_token,
             node_meta=node_meta,
             role=args.role.strip(),
+            session_token=session_file.token,
+            launch=launch,
         ), wait=is_remote)
     except KeyboardInterrupt:
         sys.exit(1)
@@ -842,6 +919,7 @@ def main():
 
     assigned_name = registration["name"]
     assigned_token = registration["token"]
+    session_file.save(assigned_token)
     mode_label = f"remote hub {hub_url}" if is_remote else f"local {hub_url}"
     print(f"  Registered as: {assigned_name} (slot {registration.get('slot', '?')}) on {mode_label}")
     print(f"  Node: {node_meta['machine']} | {node_meta['hardware']}")
@@ -923,6 +1001,7 @@ def main():
                 changed = True
             if new_token and new_token != old_token:
                 _identity["token"] = new_token
+                session_file.save(new_token)
                 changed = True
             current_name = _identity["name"]
             current_token = _identity["token"]
@@ -988,6 +1067,7 @@ def main():
     print(f"  Starting {command} in {cwd}...\n")
 
     def _heartbeat():
+        released = False
         while True:
             current_name, _ = get_identity()
             current_token = get_token()
@@ -1010,11 +1090,15 @@ def main():
                         replacement = _register_instance(
                             hub_url, agent, args.label,
                             join_token=join_token, node_meta=node_meta, role=args.role.strip(),
+                            launch=launch,
                         )
                         set_runtime_identity(replacement["name"], replacement["token"])
                         _notify_recovery(data_dir, replacement["name"])
                     except Exception:
                         pass
+                elif exc.code == 410 and not released:
+                    released = True
+                    print("  The Leader ended this session. Close this window, or start the worker again to join as a new one.")
                 time.sleep(5)
                 continue
             except Exception:

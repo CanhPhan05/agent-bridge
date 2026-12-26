@@ -26,7 +26,7 @@ from router import Router
 from agents import AgentTrigger
 from idle_checkin import IdleCheckin, checkin_prompt
 from registry import RuntimeRegistry
-from cluster import ClusterStore, safe_filename, sha256_file, storage_name
+from cluster import ClusterStore, is_tailscale_address, safe_filename, sha256_file, storage_name
 from session_store import SessionStore, validate_session_template
 from session_engine import SessionEngine
 
@@ -335,16 +335,20 @@ def _install_security_middleware(token: str, cfg: dict):
                         if req_sess and req_sess == _self.session_token:
                             return await call_next(request)
                         if _self.cluster and _self.cluster.verify_join_token(join_tok):
+                            _self.cluster.remember_host(client_ip)
                             return await call_next(request)
+                        hub_ip = (request.scope.get("server") or ("",))[0]
+                        if _self.cluster and _self.cluster.is_known_host(client_ip) and is_tailscale_address(hub_ip):
+                            return await call_next(request)
+                        if _self.registry and _self.registry.resolve_token(_extract_agent_token(request)):
+                            request.state.own_session_only = True
+                            return await call_next(request)     # a worker that goes on with its session
                         return JSONResponse(
                             {"error": "forbidden: invalid or missing X-Join-Token for remote registration"},
                             status_code=403,
                         )
-                    auth_header = request.headers.get("authorization", "")
-                    if auth_header.lower().startswith("bearer "):
-                        bearer = auth_header[7:].strip()
-                        if _self.registry and _self.registry.resolve_token(bearer):
-                            return await call_next(request)
+                    if _extract_agent_token(request):
+                        return await call_next(request)     # the route answers an unknown token with 409 or 410
                     return JSONResponse(
                         {"error": "forbidden: valid agent Bearer token required for remote access"},
                         status_code=403,
@@ -359,7 +363,7 @@ def _install_security_middleware(token: str, cfg: dict):
             # for agent-facing REST endpoints (no browser session needed).
             auth_header = request.headers.get("authorization", "")
             _agent_bearer_allowed = (
-                path in ("/api/messages", "/api/send", "/api/cluster", "/api/cluster/node", "/api/artifacts")
+                path in ("/api/messages", "/api/send", "/api/cluster", "/api/cluster/node", "/api/cluster/release", "/api/artifacts")
                 or path.startswith(("/api/rules/", "/api/triggers/", "/api/artifacts/"))
                 or _push_request_agent_path(path)
             )
@@ -476,7 +480,7 @@ def configure(cfg: dict, session_token: str = ""):
     max_hops = cfg.get("routing", {}).get("max_agent_hops", 4)
 
     # Registry: single source of truth for all live agent state
-    registry = RuntimeRegistry(data_dir=data_dir)
+    registry = RuntimeRegistry(data_dir=data_dir, keep_sessions=_cluster_allows_remote(cfg))
     registry.seed(cfg.get("agents", {}))
     registry.on_change(_on_registry_change)
 
@@ -494,9 +498,13 @@ def configure(cfg: dict, session_token: str = ""):
         agent_names=agent_names,
         default_mention=cfg.get("routing", {}).get("default", "none"),
         max_hops=max_hops,
-        online_checker=lambda: set(registry.get_active_names()) if registry else set(),
+        online_checker=lambda: set(registry.get_open_names()) if registry else set(),
     )
     agents = AgentTrigger(registry, data_dir=data_dir)
+    if registry.keep_sessions:
+        _on_registry_change()       # the router knows the kept workers before the first one is back
+        if cluster.get_leader() and not registry.is_registered(cluster.get_leader()):
+            cluster.set_leader(None)    # nobody may take over the role by taking the name
 
     # Sessions
     ROOT = Path(__file__).parent
@@ -554,7 +562,7 @@ def configure(cfg: dict, session_token: str = ""):
             # Presence expiry updates the status pills only: it does NOT deregister,
             # and nothing is posted to a channel.
             # Deregistration only happens via /api/deregister (wrapper shutdown)
-            # OR the 60s crash timeout below.
+            # OR the crash timeout below.
             # Short timeout (10s) prevents slot theft when MCP tool calls are intermittent.
             try:
                 now = _time.time()
@@ -571,10 +579,12 @@ def configure(cfg: dict, session_token: str = ""):
                             else:
                                 mcp_bridge._activity[name] = False  # auto-expire
 
-                # Crash timeout: if a wrapper hasn't heartbeated for 60s,
+                # Crash timeout: if a wrapper hasn't heartbeated for 15 s,
                 # it's dead — deregister it to free the slot.
+                # Not on a multi-machine hub: a busy hub or a network pause would cut off every
+                # machine at once. There a silent worker shows as offline and keeps its session.
                 _CRASH_TIMEOUT = 15
-                registered = set(registry.get_all_names())
+                registered = set() if registry.keep_sessions else set(registry.get_all_names())
                 for name in registered:
                     with mcp_bridge._presence_lock:
                         last_seen = mcp_bridge._presence.get(name, 0)
@@ -2438,6 +2448,13 @@ async def get_rules_freshness():
     return JSONResponse(rules.agent_freshness())
 
 
+def _refuse_token(request: Request) -> JSONResponse:
+    """409: the wrapper registers again. 410: the session was released, so it does not."""
+    if registry and registry.is_released(_extract_agent_token(request)):
+        return JSONResponse({"error": "session released by the Leader"}, status_code=410)
+    return JSONResponse({"error": "stale_session"}, status_code=409)
+
+
 @app.post("/api/register")
 async def register_agent(request: Request):
     """Wrapper calls this to register a new agent instance."""
@@ -2449,7 +2466,13 @@ async def register_agent(request: Request):
     label = body.get("label")
     if not base:
         return JSONResponse({"error": "base is required"}, status_code=400)
-    result = registry.register(base, label)
+    if getattr(getattr(request, "state", None), "own_session_only", False):
+        own = _resolve_authenticated_agent(request)
+        if not own or own["base"] != base:
+            return JSONResponse({"error": "forbidden: X-Join-Token required for a new worker"}, status_code=403)
+    result = registry.register(base, label, host=request.client.host if request.client else "",
+                               machine=str(body.get("machine", "") or "")[:64], token=_extract_agent_token(request),
+                               launch=str(body.get("launch", "") or "")[:64])
     if result is None:
         return JSONResponse({"error": f"unknown base: {base}"}, status_code=400)
     # Touch presence so the instance doesn't immediately time out
@@ -2512,12 +2535,46 @@ async def deregister_agent(name: str, request: Request):
     auth_inst = _resolve_authenticated_agent(request)
     presented_token = _extract_agent_token(request)
     if presented_token and not auth_inst:
-        return JSONResponse({"error": "stale_session"}, status_code=409)
+        return _refuse_token(request)
     if auth_inst:
         name = auth_inst["name"]
     elif registry and registry.is_agent_family(name):
         return JSONResponse({"error": "authenticated agent session required"}, status_code=403)
 
+    if registry.keep_sessions:
+        # The worker closed. Its session stays, offline, until the Leader releases it (/api/cluster/release);
+        # started again on the same machine it goes on under the same name.
+        if not registry.mark_closed(name):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        import mcp_bridge
+        with mcp_bridge._presence_lock:
+            mcp_bridge._presence.pop(name, None)
+        mcp_bridge.set_active(name, False)
+        await broadcast_status()
+        return JSONResponse({"ok": True, "kept": True})
+    return _remove_agent(name)
+
+
+@app.post("/api/cluster/release")
+async def release_agent(request: Request):
+    """End a worker's session for good: the elected Leader or a human only."""
+    auth_inst = _resolve_authenticated_agent(request)
+    leader = cluster.get_leader() if cluster else None
+    if not _is_human_request(request) and not (auth_inst and leader and auth_inst["name"] == leader):
+        return JSONResponse({"error": "only the Leader or a human can release a worker"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    name = str(body.get("name", "")).strip()
+    if not name:
+        return JSONResponse({"error": "name of a worker is required"}, status_code=400)
+    if name == leader and auth_inst:
+        return JSONResponse({"error": "the Leader cannot release itself: a person chooses another Leader first"}, status_code=400)
+    return _remove_agent(name)
+
+
+def _remove_agent(name: str) -> JSONResponse:
     result = registry.deregister(name)
     if result is None:
         return JSONResponse({"error": "not found"}, status_code=404)
@@ -2595,7 +2652,7 @@ async def heartbeat(agent_name: str, request: Request):
     auth_inst = _resolve_authenticated_agent(request)
     presented_token = _extract_agent_token(request)
     if presented_token and not auth_inst:
-        return JSONResponse({"error": "stale_session"}, status_code=409)
+        return _refuse_token(request)
     if registry and registry.is_agent_family(agent_name) and not auth_inst:
         return JSONResponse({"error": "authenticated agent session required"}, status_code=403)
 
@@ -2604,6 +2661,9 @@ async def heartbeat(agent_name: str, request: Request):
         mcp_bridge._presence[current_name] = __import__("time").time()
     if cluster:
         client_ip = request.client.host if request.client else ""
+        if auth_inst:
+            registry.note_host(current_name, client_ip)
+            cluster.follow_host(current_name, client_ip)
         cluster.touch_node(current_name, host=client_ip)
     # Optional activity report from wrapper's terminal monitor
     _activity_changed = False
@@ -2621,7 +2681,9 @@ async def heartbeat(agent_name: str, request: Request):
         await broadcast_status()
     # Return canonical name so wrapper can track renames
     resp = {"ok": True, "name": current_name}
-    if registry:
+    if auth_inst:
+        resp["pending"] = auth_inst.get("state") == "pending"   # the token says who it is, whatever names were used before
+    elif registry:
         # Follow rename chain (e.g. claude-2 was renamed to claude-music)
         canonical = registry.resolve_name(current_name)
         inst = registry.get_instance(canonical)
@@ -3160,6 +3222,9 @@ async def start_session(request: Request):
     # Auto-fill cast from available agents if not fully provided
     if not cast:
         online = registry.get_active_names() if registry else []
+        if registry and registry.keep_sessions:     # these include workers that are away
+            import mcp_bridge
+            online = [n for n in online if mcp_bridge.is_online(n)]
         roles = tmpl.get("roles", [])
         cast = _auto_cast(roles, online, started_by)
         if not cast:

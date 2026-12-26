@@ -93,6 +93,11 @@ sh macos-linux/join_worker.sh claude http://100.64.0.10:8300 "<JOIN_TOKEN>" gpu-
 
 - A worker sends a heartbeat every 5 seconds and keeps trying for as long as it runs. After a network drop, a sleeping laptop or a Hub restart it reconnects under the same name, with no action needed.
 - If the Hub is not reachable when a worker starts, the worker waits and retries (every 2 to 30 seconds). A wrong Join Token stops it at once.
+- The Hub never ends a worker's session by itself, however long the worker is silent, and also not when it closes: it shows as offline and keeps its name. What it was told waits for up to 7 days. `@all` leaves out workers that closed.
+- A worker started again goes on under its former name: after a normal close through its label and machine, after a crash or a closed window through a session file in its `data` folder. A session that is only silent is never handed to another worker.
+- Only the elected Leader or a person ends a session: `POST /api/cluster/release` with `{"name": "codex-2"}`. That worker does not come back by itself.
+- Only the current Leader can hand over the Leader role from a tool; a person can choose any Leader in the panel.
+- A machine shows the `Join Token` once. After that its Tailscale address is known to the Hub and new workers on it join without the token: leave out `-JoinToken` / `--join-token`.
 - The panel shows each machine as **Working**, **Idle** or **Offline · seen 3 min ago**.
 
 ### Idle workers ask for work
@@ -177,4 +182,4 @@ Notes:
 - Choosing the Leader (`POST /api/cluster/leader`) requires the browser session token (the person in control).
 - Approving or rejecting a push request (`/api/push-requests/{id}/approve|reject`) only works with the browser session token. Only the current Leader can take and push an approved request, and each request is applied once.
 - Only the Leader machine holds git credentials; prefer a deploy key or a fine-grained token that can write to this one repository only.
-- Registration from another machine (`POST /api/register`) is rejected with `403` when `X-Join-Token` is missing or wrong.
+- Registration from another machine (`POST /api/register`) is rejected with `403` when `X-Join-Token` is missing or wrong, unless the request comes from a Tailscale address (`100.64.0.0/10`) that joined with the token before. Addresses of the local network always need the token. Every program on a known machine can join: to forget all known machines, set a new `join_token`.

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -lt 3 ]; then
-  echo "Usage: $0 <agent> <hub-url> <join-token> [machine] [hardware]"
+if [ "$#" -lt 2 ]; then
+  echo "Usage: $0 <agent> <hub-url> [join-token] [machine] [hardware]"
+  echo "The join token is needed once for a new machine; the hub remembers its Tailscale address. Then leave it out or give \"\"."
   echo "Example: $0 claude http://100.64.0.10:8300 MY_TOKEN gpu-rtx4090"
   exit 1
 fi
 
 AGENT="$1"
 HUB_URL="$2"
-JOIN_TOKEN="$3"
+JOIN_TOKEN="${3:-}"
 MACHINE="${4:-$(hostname)}"
 HARDWARE="${5:-}"
 
@@ -22,7 +23,10 @@ if [ ! -x ".venv/bin/python" ]; then
   .venv/bin/pip install -r requirements.txt
 fi
 
-EXTRA_ARGS=(--hub "$HUB_URL" --join-token "$JOIN_TOKEN" --machine "$MACHINE")
+EXTRA_ARGS=(--hub "$HUB_URL" --machine "$MACHINE")
+if [ -n "$JOIN_TOKEN" ]; then
+  EXTRA_ARGS+=(--join-token "$JOIN_TOKEN")
+fi
 if [ -n "$HARDWARE" ]; then
   EXTRA_ARGS+=(--hardware "$HARDWARE")
 fi

@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidateSet("claude","codex","antigravity","gemini","qwen","kimi","kilo","copilot","codebuddy")][string]$Agent,
     [Parameter(Mandatory=$true)][string]$Hub,
-    [Parameter(Mandatory=$true)][string]$JoinToken,
+    [string]$JoinToken = "",   # needed once for a new machine; the hub remembers its Tailscale address
     [string]$Machine = $env:COMPUTERNAME,
     [string]$Hardware = "",
     [string]$Tags = "",
@@ -20,7 +20,8 @@ if (-not (Test-Path $VenvPy)) {
     & $VenvPy -m pip install -r (Join-Path $RepoRoot "requirements.txt")
 }
 
-$ArgsList = @("wrapper.py", $Agent, "--hub", $Hub, "--join-token", $JoinToken, "--machine", $Machine)
+$ArgsList = @("wrapper.py", $Agent, "--hub", $Hub, "--machine", $Machine)
+if ($JoinToken){ $ArgsList += @("--join-token", $JoinToken) }
 if ($Hardware) { $ArgsList += @("--hardware", $Hardware) }
 if ($Tags)     { $ArgsList += @("--tags", $Tags) }
 if ($Role)     { $ArgsList += @("--role", $Role) }

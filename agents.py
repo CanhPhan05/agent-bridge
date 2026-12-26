@@ -10,6 +10,7 @@ log = logging.getLogger(__name__)
 
 # A note nobody picked up in this long is out of date, e.g. left by an agent closed last week.
 NOTE_MAX_AGE = 60 * 60
+KEPT_NOTE_MAX_AGE = 7 * 24 * 60 * 60  # on a multi-machine hub a worker that is away keeps its session, and what it was told
 COMMAND_MAX_AGE = 60  # "//clear" was meant for the session that was open then, not a later one
 
 
@@ -33,7 +34,7 @@ def take_notes(queue_file: Path) -> list[dict]:
             continue
         if not isinstance(note, dict):
             continue
-        max_age = COMMAND_MAX_AGE if note.get("raw") else NOTE_MAX_AGE
+        max_age = COMMAND_MAX_AGE if note.get("raw") else KEPT_NOTE_MAX_AGE if note.get("keep") else NOTE_MAX_AGE
         if time.time() - note.get("at", written) < max_age:
             notes.append(note)
     return notes
@@ -100,8 +101,11 @@ class AgentTrigger:
             entry["job_id"] = job_id
         if kwargs.get("idle"):
             entry["idle"] = True  # the wrapper drops it if the agent is waiting on a question
-        elif self.on_work:
-            self.on_work(agent_name)
+        else:
+            if getattr(self._registry, "keep_sessions", False) is True:
+                entry["keep"] = True
+            if self.on_work:
+                self.on_work(agent_name)
 
         with open(queue_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
@@ -130,8 +134,11 @@ class AgentTrigger:
             entry["job_id"] = job_id
         if kwargs.get("idle"):
             entry["idle"] = True  # the wrapper drops it if the agent is waiting on a question
-        elif self.on_work:
-            self.on_work(agent_name)
+        else:
+            if getattr(self._registry, "keep_sessions", False) is True:
+                entry["keep"] = True
+            if self.on_work:
+                self.on_work(agent_name)
 
         with open(queue_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")

@@ -878,9 +878,15 @@ def chat_claim(sender: str, name: str = "", ctx: Context | None = None) -> str:
     if not registry:
         return "Error: registry not available."
     target = name.strip() if name.strip() else None
-    result = registry.claim(sender, target)
+    own = _authenticated_instance(ctx) is not None
+    result = registry.claim(sender, target, exact=own)
     if isinstance(result, str):
         return f"Error: {result}"
+    if own and result.get("name") != sender:
+        import app as _app
+        migrate_identity(sender, result["name"])
+        if _app.cluster:
+            _app.cluster.rename_node(sender, result["name"])    # its machine, and the Leader role if it has that
     # Touch presence with the CONFIRMED name (may differ from sender)
     confirmed = result.get("name", sender)
     _touch_presence(confirmed)
@@ -954,7 +960,7 @@ def chat_cluster(
 
     Actions:
       - status: Return JSON with current leader, connected machines, GPUs/hardware, roles, and online state.
-      - set_leader: Transfer Leader role to `target` agent (only humans or the current leader should normally do this).
+      - set_leader: Transfer Leader role to `target` agent (only the current Leader; people use the Cluster panel).
     """
     sender, err = _resolve_tool_identity(sender, ctx, field_name="sender", required=False)
     if err:
@@ -967,6 +973,8 @@ def chat_cluster(
         snap = _app._cluster_snapshot(include_join_token=False)
         return json.dumps(snap, indent=2, ensure_ascii=False)
     if action == "set_leader":
+        if not _authenticated_instance(ctx) or sender != _app.cluster.get_leader():
+            return "Error: only the current Leader can hand over the role. A person can choose a Leader in the Cluster panel."
         new_leader = target.strip() or None
         if new_leader and registry and not registry.is_registered(new_leader) and not _app.cluster.get_node(new_leader):
             return f"Error: unknown agent/node '{new_leader}'."

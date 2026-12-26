@@ -7,13 +7,17 @@ Thread-safe: a single threading.Lock guards all mutations.
 """
 
 import colorsys
+import hashlib
 import json
+import logging
 import secrets
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -29,11 +33,21 @@ class Instance:
     epoch: int = 1
     state: str = "pending"   # "pending" | "active"
     registered_at: float = field(default_factory=time.time)
+    host: str = ""           # address its worker connects from
+    machine: str = ""        # name its worker gave
+    closed: bool = False     # its worker said goodbye (kept sessions only)
+    closed_at: float = 0.0   # not saved
+    launch: str = ""         # id its worker gave itself when it started
 
 
 class RuntimeRegistry:
-    def __init__(self, data_dir: str = "./data"):
+    def __init__(self, data_dir: str = "./data", keep_sessions: bool = False):
+        # Multi-machine hub: a session is never given up. A worker that is silent, asleep or closed keeps its name, slot and
+        # token, also over a restart of the hub, until the Leader or a person releases it (deregister).
+        self.keep_sessions = keep_sessions
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._released: list[str] = []              # hashes of released tokens: their workers must not join again by themselves
         self._bases: dict[str, dict] = {}          # base name → config template
         self._instances: dict[str, Instance] = {}   # canonical name → Instance
         self._renames: dict[str, str] = {}           # old name → new name (for heartbeat redirect)
@@ -98,18 +112,28 @@ class RuntimeRegistry:
         Tokens live in the local ./data dir, consistent with the existing local-only
         posture (server binds 127.0.0.1). Must be called outside the lock.
         """
-        try:
-            self._data_dir.mkdir(parents=True, exist_ok=True)
-            with self._lock:
-                data = {
-                    "instances": {n: _inst_full(i) for n, i in self._instances.items()},
-                    "reclaimable": {n: _inst_full(i) for n, i in self._reclaimable.items()},
-                }
-            tmp = self._instances_path().with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), "utf-8")
-            tmp.replace(self._instances_path())
-        except Exception:
-            pass
+        with self._save_lock:       # one writer at a time, so the last state is the one on disk
+            for wait in (0.05, 0.2, 0.5, None):
+                try:
+                    self._data_dir.mkdir(parents=True, exist_ok=True)
+                    with self._lock:
+                        data = {
+                            "instances": {n: _inst_full(i) for n, i in self._instances.items()},
+                            "reclaimable": {n: _inst_full(i) for n, i in self._reclaimable.items()},
+                            "released": list(self._released),
+                        }
+                    tmp = self._instances_path().with_suffix(".tmp")
+                    tmp.write_text(json.dumps(data), "utf-8")
+                    tmp.replace(self._instances_path())
+                    return
+                except OSError as exc:      # Windows: another program has the file open
+                    if wait is None:
+                        log.error("Could not save the agent sessions: %s", exc)
+                    else:
+                        time.sleep(wait)
+                except Exception:
+                    log.exception("Could not save the agent sessions")
+                    return
 
     def _load_instances(self):
         p = self._instances_path()
@@ -118,6 +142,20 @@ class RuntimeRegistry:
         try:
             data = json.loads(p.read_text("utf-8"))
         except Exception:
+            return
+        released = data.get("released")
+        self._released = [t for t in released if isinstance(t, str)] if isinstance(released, list) else []
+        if self.keep_sessions:
+            for section in ("instances", "reclaimable"):
+                for d in data.get(section, {}).values():
+                    try:
+                        inst = _inst_from_dict(d)
+                    except Exception:
+                        continue
+                    if inst.name in self._instances or any(i.base == inst.base and i.slot == inst.slot for i in self._instances.values()):
+                        inst.slot = self._free_slot_locked(inst.base)       # written by a hub that did not keep sessions
+                        inst.name = f"{inst.base}-{inst.slot}"
+                    self._instances[inst.name] = inst
             return
         # On startup nobody is proven alive: a persisted "active" instance may be a
         # dead pre-restart wrapper. Load everything as reclaimable — a wrapper that is
@@ -177,23 +215,62 @@ class RuntimeRegistry:
                    if rn in live_names or (ri.base, ri.slot) in live_coords]:
             del self._reclaimable[rn]
 
+    def _free_slot_locked(self, base: str) -> int:
+        """First slot of a family that nobody holds, also not by its name."""
+        taken = {i.slot for i in self._instances.values() if i.base == base}
+        slot = 1
+        while slot in taken or f"{base}-{slot}" in self._instances:
+            slot += 1
+        return slot
+
+    def _continued_locked(self, base: str, label: str | None, host: str, machine: str, token: str,
+                          launch: str) -> Instance | None:
+        """The kept session a starting worker goes on with: the one whose token it shows, the one it was given a moment ago when
+        the answer came too late for it (`launch`), or one that was closed on the same
+        machine and has the same label. A session that is only silent is never handed over: its worker may be busy or asleep."""
+        if not self.keep_sessions:
+            return None
+        family = [i for i in self._instances.values() if i.base == base]
+        for inst in family:
+            if (token and inst.token == token) or (launch and inst.launch == launch):
+                return inst
+        plain = self._bases[base].get("label", base.capitalize())
+        for inst in family:
+            same_label = inst.label == label if label else inst.label in (plain, f"{plain} {inst.slot}")
+            if inst.closed and host and inst.host == host and inst.machine in ("", machine) and same_label:
+                inst.token = secrets.token_hex(16)
+                inst.epoch += 1
+                return inst
+        return None
+
     # --- Registration ---
 
-    def register(self, base: str, label: str | None = None) -> dict | None:
+    def register(self, base: str, label: str | None = None, *, host: str = "", machine: str = "",
+                 token: str = "", launch: str = "") -> dict | None:
         """Register a new instance of `base`. Returns slot info or None if unknown base.
 
         When a 2nd instance registers, slot 1 is renamed from 'base' to 'base-1'
         to prevent identity ambiguity. The rename info is returned as '_renamed_slot1'.
+
+        While sessions are kept, a worker that starts again goes on under its former name
+        (see _continued_locked).
         """
         with self._lock:
             if base not in self._bases:
                 return None
 
-            # Find next free slot
-            taken = {i.slot for i in self._instances.values() if i.base == base}
-            slot = 1
-            while slot in taken:
-                slot += 1
+            kept = self._continued_locked(base, label, host, machine, token, launch)
+            if kept:
+                kept.state, kept.closed = "active", False
+                kept.host, kept.machine, kept.launch = host or kept.host, machine or kept.machine, launch
+                result = _inst_dict(kept, include_token=True)
+        if kept:
+            self._notify()
+            self._save_instances()
+            return result
+
+        with self._lock:
+            slot = self._free_slot_locked(base)
 
             # When a 2nd instance registers, rename slot-1 from "base" to "base-1"
             # so that no instance shares a name with the base family.  This prevents
@@ -206,19 +283,24 @@ class RuntimeRegistry:
                     del self._instances[base]
                     slot1.name = new_s1_name
                     base_cfg = self._bases[base]
-                    slot1.label = f"{base_cfg.get('label', base.capitalize())} 1"
+                    if not self.keep_sessions or slot1.label == base_cfg.get("label", base.capitalize()):   # not one its worker chose
+                        slot1.label = f"{base_cfg.get('label', base.capitalize())} 1"
                     # Color stays the same (slot 1 = base color)
                     self._instances[new_s1_name] = slot1
+                    self._renames.pop(new_s1_name, None)
                     self._renames[base] = new_s1_name
                     renamed_slot1 = {"old": base, "new": new_s1_name}
 
-            name = base if slot == 1 else f"{base}-{slot}"
+            # With kept sessions nobody is renamed back to the base name when a family shrinks, so
+            # slot 1 can be free beside others: only a worker that is alone has the family's name.
+            alone = not (self.keep_sessions and any(i.base == base for i in self._instances.values()))
+            name = base if slot == 1 and alone else f"{base}-{slot}"
             base_cfg = self._bases[base]
             color = _derive_color(base_cfg.get("color", "#888"), slot)
 
             if label:
                 lbl = label
-            elif slot == 1:
+            elif name == base:
                 lbl = base_cfg.get("label", base.capitalize())
             else:
                 lbl = f"{base_cfg.get('label', base.capitalize())} {slot}"
@@ -227,8 +309,9 @@ class RuntimeRegistry:
             # recovery/reclaim still uses chat_claim, but normal startup should
             # not block on a manual confirmation step.
             state = "active"
-            inst = Instance(name=name, base=base, slot=slot, label=lbl, color=color, state=state)
+            inst = Instance(name=name, base=base, slot=slot, label=lbl, color=color, state=state, host=host, machine=machine, launch=launch)
             self._instances[name] = inst
+            self._renames.pop(name, None)       # the name is this session's now, not a former name of another one
             # Fresh registration (plus any slot-1 rename above) supersedes reclaimable
             # identities sharing those names/(base, slot) coordinates — including custom
             # aliases that don't match `name`. Enforces fresh-wins by coordinate, not name.
@@ -266,11 +349,13 @@ class RuntimeRegistry:
             del self._instances[name]
             if reclaimable:
                 self._reclaimable[name] = inst_removed  # token recoverable on reconnect (sleep)
+            elif self.keep_sessions:
+                self._released = self._released[-999:] + [_token_hash(inst_removed.token)]
 
             # If family drops to 1 instance with a numbered name, rename back to base
             renamed_back = None
             family = [i for i in self._instances.values() if i.base == base]
-            if len(family) == 1:
+            if len(family) == 1 and not self.keep_sessions:
                 remaining = family[0]
                 r_base, r_slot = self._parse_name(remaining.name)
                 if r_base == base and remaining.name != base:
@@ -300,7 +385,7 @@ class RuntimeRegistry:
 
     # --- Identity Claim ---
 
-    def claim(self, sender: str, target_name: str | None = None) -> dict | str:
+    def claim(self, sender: str, target_name: str | None = None, *, exact: bool = False) -> dict | str:
         """Claim an identity. Returns instance dict on success, error string on failure.
 
         Family-based matching: sender can be a base family name (e.g. 'claude')
@@ -309,6 +394,7 @@ class RuntimeRegistry:
         - sender='claude', no target: assign first unclaimed claude instance
         - sender='claude', target='claude-music': assign unclaimed instance AND rename
         - sender='claude-2' (exact match): confirm that specific instance
+        - exact: `sender` is the name of the caller's own session, never a family
         """
         error = None
         result = None
@@ -320,7 +406,7 @@ class RuntimeRegistry:
             # If sender is a base family name, use family-based matching
             # (don't exact-match the slot-1 instance — that causes both
             # callers to claim the same identity)
-            if sender in self._bases:
+            if sender in self._bases and not (exact and sender in self._instances):
                 # Find first unclaimed (pending) instance in this family
                 for candidate in self._instances.values():
                     if candidate.base == sender and candidate.state == "pending":
@@ -383,6 +469,7 @@ class RuntimeRegistry:
                             # Custom name (e.g. 'claude-music') — keep slot color, use name as label
                             inst.label = target_name
                         self._instances[target_name] = inst
+                        self._renames.pop(target_name, None)
                         # Track rename so wrapper can discover it via heartbeat
                         self._renames[old_name] = target_name
                         result = _inst_dict(inst)
@@ -468,6 +555,7 @@ class RuntimeRegistry:
                     inst.color = _derive_color(base_cfg.get("color", "#888"), t_slot)
 
                 self._instances[new_name] = inst
+                self._renames.pop(new_name, None)
                 self._renames[old_name] = new_name
                 result = _inst_dict(inst)
 
@@ -598,6 +686,8 @@ class RuntimeRegistry:
                 members = [i.name for i in self._instances.values()
                            if i.base == name and i.state == "active"]
                 if members:
+                    if len(members) > 1:
+                        members = [n for n in members if not self._instances[n].closed]
                     return members if len(members) == 1 else []
             return [name]
 
@@ -673,6 +763,36 @@ class RuntimeRegistry:
             self._save_instances()
         return result
 
+    def note_host(self, name: str, host: str):
+        """A session's worker is there: remember where it connects from."""
+        with self._lock:
+            inst = self._instances.get(name)
+            if not inst or ((not host or inst.host == host) and not inst.closed):
+                return
+            if inst.closed and time.time() - inst.closed_at < 10:
+                return      # sent before it closed
+            inst.host, inst.closed = host or inst.host, False
+        self._save_instances()
+
+    def mark_closed(self, name: str) -> bool:
+        """Its worker said goodbye: the session is kept for the next worker started on the same machine."""
+        with self._lock:
+            inst = self._instances.get(name)
+            if not inst:
+                return False
+            inst.closed, inst.closed_at = True, time.time()
+        self._save_instances()
+        return True
+
+    def is_released(self, token: str) -> bool:
+        with self._lock:
+            return bool(token) and _token_hash(token) in self._released
+
+    def get_open_names(self) -> list[str]:
+        """Active sessions whose worker did not close."""
+        with self._lock:
+            return [n for n, i in self._instances.items() if i.state == "active" and not i.closed]
+
     def get_pending(self) -> list[dict]:
         """All pending instances (for timeout checks)."""
         with self._lock:
@@ -721,6 +841,10 @@ class RuntimeRegistry:
 
 # --- Module-level helpers ---
 
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def _inst_dict(inst: Instance, include_token: bool = False) -> dict:
     d = {
         "identity_id": inst.identity_id,
@@ -740,6 +864,8 @@ def _inst_full(inst: Instance) -> dict:
         "name": inst.name, "base": inst.base, "slot": inst.slot, "label": inst.label,
         "color": inst.color, "identity_id": inst.identity_id, "token": inst.token,
         "epoch": inst.epoch, "state": inst.state, "registered_at": inst.registered_at,
+        "host": inst.host, "machine": inst.machine, "closed": inst.closed,
+        "launch": inst.launch,
     }
 
 
@@ -748,7 +874,8 @@ def _inst_from_dict(d: dict) -> Instance:
         name=d["name"], base=d["base"], slot=int(d["slot"]), label=d["label"],
         color=d["color"], identity_id=d.get("identity_id", uuid.uuid4().hex),
         token=d["token"], epoch=int(d.get("epoch", 1)), state=d.get("state", "active"),
-        registered_at=float(d.get("registered_at", time.time())),
+        registered_at=float(d.get("registered_at", time.time())), host=str(d.get("host", "")),
+        machine=str(d.get("machine", "")), closed=bool(d.get("closed", False)), launch=str(d.get("launch", "")),
     )
 
 

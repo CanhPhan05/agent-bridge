@@ -140,11 +140,21 @@ def is_safe_branch(name: str) -> bool:
     return not (".." in name or "//" in name or name.endswith((".lock", "/", ".")) or "@{" in name)
 
 
+def is_tailscale_address(host: Any) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address in ipaddress.ip_network("100.64.0.0/10" if address.version == 4 else "fd7a:115c:a1e0::/48")
+
+
 class ClusterStore:
     """Tracks multi-machine node metadata, elected leader, join token, and artifacts."""
 
     def __init__(self, data_dir: str | Path = "./data", upload_dir: str | Path = "./uploads"):
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._data_dir = Path(data_dir)
         self._upload_dir = Path(upload_dir)
         self._cluster_file = self._data_dir / "cluster.json"
@@ -153,6 +163,7 @@ class ClusterStore:
         self._nodes: dict[str, dict[str, Any]] = {}
         self._leader: str | None = None
         self._join_token: str = ""
+        self._known_hosts: set[str] = set()   # Tailscale addresses that joined with the token once
         self._artifacts: list[dict[str, Any]] = []
         self._push_requests: list[dict[str, Any]] = []
         self._on_change_cbs: list = []
@@ -184,6 +195,10 @@ class ClusterStore:
                 self._leader = leader if isinstance(leader, str) and leader else None
                 jt = data.get("join_token", "")
                 self._join_token = jt if isinstance(jt, str) else ""
+                known = data.get("known_hosts")
+                if not isinstance(known, list):     # first start with this version: the machines that are in already
+                    known = [n.get("host") for n in self._nodes.values() if isinstance(n, dict) and n.get("remote")]
+                self._known_hosts = {h for h in known if is_tailscale_address(h)}
             except Exception:
                 pass
         if self._artifacts_file.exists():
@@ -202,12 +217,17 @@ class ClusterStore:
                 pass
 
     def _save_cluster(self):
+        with self._save_lock:
+            self._write_cluster()
+
+    def _write_cluster(self):
         try:
             self._data_dir.mkdir(parents=True, exist_ok=True)
             with self._lock:
                 payload = {
                     "leader": self._leader,
                     "join_token": self._join_token,
+                    "known_hosts": sorted(self._known_hosts),
                     "nodes": self._nodes,
                 }
             tmp = self._cluster_file.with_suffix(".tmp")
@@ -244,6 +264,8 @@ class ClusterStore:
         """Use configured token if provided, else keep existing or generate one."""
         with self._lock:
             if configured_token and configured_token.strip():
+                if self._join_token and self._join_token != configured_token.strip():
+                    self._known_hosts.clear()       # a new token: every machine shows it once more
                 self._join_token = configured_token.strip()
                 changed = True
             elif not self._join_token:
@@ -266,6 +288,22 @@ class ClusterStore:
         if not expected or not candidate:
             return False
         return secrets.compare_digest(candidate.strip(), expected)
+
+    def remember_host(self, host: str):
+        """A machine that showed the join token does not have to show it again (is_known_host)."""
+        if not is_tailscale_address(host):
+            return
+        with self._lock:
+            if host in self._known_hosts:
+                return
+            self._known_hosts.add(host)
+        self._save_cluster()
+
+    def is_known_host(self, host: str) -> bool:
+        """True for a Tailscale address that joined before. Tailscale ties an address to one machine's key; an address of
+        the local network can pass to another machine, so those always need the join token."""
+        with self._lock:
+            return is_tailscale_address(host) and host in self._known_hosts
 
     # --- Nodes ---
 
@@ -315,6 +353,21 @@ class ClusterStore:
                     changed = True
         if changed:
             self._save_cluster()
+
+    def follow_host(self, agent_name: str, host: str):
+        """Keep the machine shown for a session true: when a name comes to be used from another address, it takes the
+        description of that machine from the last session that connected from there."""
+        with self._lock:
+            node = self._nodes.get(agent_name)
+            if not host or (node and node.get("host") == host):
+                return
+            same = [n for k, n in self._nodes.items() if k != agent_name and n.get("host") == host]
+            if not same:
+                return
+            source = max(same, key=lambda n: n.get("last_seen", 0))
+            self._nodes[agent_name] = {**source, "name": agent_name, "last_seen": time.time()}
+        self._save_cluster()
+        self._notify()
 
     def rename_node(self, old_name: str, new_name: str):
         changed = False
@@ -384,7 +437,8 @@ class ClusterStore:
                     continue
                 hw = info.get("gpu") or info.get("hardware") or "unspecified hardware"
                 mach = info.get("machine") or "local"
-                workers.append(f"@{n} [{mach}: {hw}]")
+                away = " (offline)" if time.time() - info.get("last_seen", 0) > 60 else ""
+                workers.append(f"@{n} [{mach}: {hw}]{away}")
             worker_str = ", ".join(workers) if workers else "none connected yet"
             return (
                 f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
