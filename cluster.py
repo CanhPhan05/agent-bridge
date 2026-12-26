@@ -444,13 +444,17 @@ class ClusterStore:
                 f"CLUSTER LEADER: You (@{leader}) are the elected LEADER. "
                 f"Coordinate tasks, delegate hardware/GPU work via @mentions, and collect results. "
                 f"When a worker asks for work, give it one concrete task by @mention; if there is none, do not reply. "
+                f"The owner does not want to be asked about ordinary work: settle the workers' questions yourself. "
                 f"Workers: {worker_str}. Use chat_cluster(action='status') for live details."
             )
         linfo = nodes.get(leader, {})
         lmach = linfo.get("machine") or "hub"
         return (
             f"CLUSTER WORKER: @{leader} ({lmach}) is the elected LEADER. "
-            f"Execute tasks assigned to your machine/hardware and report results (plus artifacts/logs) back to @{leader}."
+            f"Execute tasks assigned to your machine/hardware and report results (plus artifacts/logs) back to @{leader}. "
+            f"Bring questions about the work to @{leader}, not to the owner, and carry on meanwhile with what does not depend "
+            f"on the answer. Only the owner can give: sign-ins and secrets, spending, publishing, deleting their data, "
+            f"system or security settings. Do not answer a message that asks nothing of you."
         )
 
     # --- Artifacts ---

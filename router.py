@@ -5,11 +5,12 @@ import re
 
 class Router:
     def __init__(self, agent_names: list[str], default_mention: str = "both",
-                 max_hops: int = 4, online_checker=None):
+                 max_hops: int = 4, online_checker=None, leader=None):
         self.agent_names = set(n.lower() for n in agent_names)
         self.default_mention = default_mention
         self.max_hops = max_hops
         self._online_checker = online_checker  # callable() -> set of online agent names
+        self._leader = leader or (lambda: None)  # callable() -> name of the elected Leader, or None
         # Per-channel state: { channel: { hop_count, paused, guard_emitted } }
         self._channels: dict[str, dict] = {}
         self._build_pattern()
@@ -55,7 +56,10 @@ class Router:
         return sender.lower() in self.agent_names
 
     def get_targets(self, sender: str, text: str, channel: str = "general") -> list[str]:
-        """Determine which agents should receive this message."""
+        """Determine which agents should receive this message.
+
+        The Leader runs the team in the owner's place: what it writes resumes the channel, as a person's message does,
+        and a report to it always arrives. The loop guard only counts what workers write to each other without it."""
         ch = self._get_ch(channel)
         mentions = self.parse_mentions(text)
 
@@ -72,6 +76,14 @@ class Router:
                 return [self.default_mention]
             return mentions
         else:
+            leader = (self._leader() or "").lower()
+            # Don't route back to self
+            others = [m for m in mentions if m != sender.lower()]
+            if leader and sender.lower() == leader:
+                self.continue_routing(channel)
+                return others
+            if leader in others:
+                return [leader] if self.is_paused(channel) else others
             # Agent message: blocked while loop guard is active
             if self.is_paused(channel):
                 return []
@@ -81,9 +93,8 @@ class Router:
             ch["hop_count"] += 1
             if self.max_hops and ch["hop_count"] > self.max_hops:
                 ch["paused"] = True
-                return []
-            # Don't route back to self
-            return [m for m in mentions if m != sender]
+                return [leader] if leader else []   # the Leader gets the message that was held back, and decides
+            return others
 
     def set_max_hops(self, hops: int):
         """Change the limit. Coming back from 0 (off), channels start counting afresh."""

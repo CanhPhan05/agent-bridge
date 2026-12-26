@@ -112,8 +112,9 @@ idle_checkin_max_minutes = 60
 
 No check-in is sent when:
 - no Leader is chosen, or the Leader is offline;
-- the worker's terminal shows a question, such as a permission prompt, so nothing is ever answered by accident;
-- the **Loop guard** has paused the channel. By default it pauses after 4 agent-to-agent messages, until a person writes a message or types `/continue`. For long unattended runs, raise **Loop guard** in Settings (`0` = off, which also removes the protection against agents talking in circles and spending tokens).
+- the worker's terminal shows a question, such as a permission prompt, so nothing is ever answered by accident.
+
+**The Leader runs the team without waiting for a person.** The **Loop guard** (Settings, 4 messages by default) only counts what workers write to each other without the Leader. When it holds a message back, that message goes to the Leader, and the Leader's next message resumes the channel. Reports to the Leader and tasks from it are never held back, so a Leader and a worker that keep answering each other are not stopped either: each is told not to answer a message that asks nothing of it. Without a Leader, a person resumes the channel with any message or `/continue`.
 
 Update both the Hub and the worker machines to use this.
 

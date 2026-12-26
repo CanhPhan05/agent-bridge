@@ -245,7 +245,7 @@ You type "@claude what's the status on the renderer?"
   → wrapper injects "use mcp to read #general - you're mentioned..." into Claude's terminal
   → Claude reads recent messages, sees your question, responds in the channel
   → If Claude @mentions @codex, the same happens in Codex's terminal
-  → Agents go back and forth until the loop guard pauses for your review
+  → Agents go back and forth until the loop guard pauses for the Leader's or your review
 
 No copy-pasting between terminals. No manual prompting.
 Agents wake each other up, coordinate, and report back.
@@ -403,7 +403,7 @@ The schedule popover validates that at least one agent is toggled before enablin
 Type `/` in the input to open a Slack-style autocomplete menu:
 
 - `/summary @agent` — ask an agent to summarize recent messages in the current channel
-- `/continue` — resume after the loop guard pauses an agent-to-agent chain
+- `/continue` — resume after the loop guard pauses an agent-to-agent chain (the elected Leader resumes it with any message)
 - `/clear` — clear messages in the current channel
 
 **Two slashes run a command in an agent's own terminal.** `@claude //compact` types `/compact` into Claude's terminal, and it works with any command that CLI has. Tag one agent and make it the whole message; the message box shows what will happen before you send it. The result appears in the agent's terminal, not in the chat.
@@ -456,7 +456,7 @@ agentchattr is designed to keep coordination lightweight:
 
 - `chat_read(sender=...)` auto-tracks a per-agent cursor — subsequent calls return only new messages, including any that arrived while the agent was working
 - `chat_resync(sender=...)` gives an explicit full refresh when you actually need it
-- loop guard pauses long agent-to-agent chains and requires `/continue`
+- loop guard pauses long agent-to-agent chains until the elected Leader writes, or a person does (or types `/continue`)
 - reply threading + targeted `@mentions` reduce irrelevant context fanout
 - a small set of MCP tools — minimizes system prompt overhead
 
@@ -612,7 +612,7 @@ temperature = 1.0
 
 [routing]
 default = "none"            # "none" = only @mentions trigger agents
-max_agent_hops = 4          # pause after N agent-to-agent messages (0 = never)
+max_agent_hops = 4          # pause after N agent-to-agent messages without the Leader (0 = never)
 
 [mcp]
 http_port = 8200            # MCP streamable-http (Claude Code, Codex)

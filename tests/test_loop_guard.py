@@ -37,5 +37,40 @@ class LoopGuardTests(unittest.TestCase):
         self.assertEqual(self.bounce(router, 10), 4)
 
 
+class LeaderTests(unittest.TestCase):
+    """The Leader stands in for the owner: only workers talking among themselves are held back."""
+
+    def setUp(self):
+        self.leader = "lead"
+        self.router = Router(["lead", "gpu", "cp"], "none", 2, leader=lambda: self.leader)
+
+    def pause(self):
+        return [self.router.get_targets("gpu", "@cp hi") for _ in range(4)]
+
+    def test_leader_and_worker_are_never_held_back(self):
+        for _ in range(50):
+            self.assertEqual(self.router.get_targets("lead", "@gpu next"), ["gpu"])
+            self.assertEqual(self.router.get_targets("gpu", "@lead done"), ["lead"])
+        self.assertFalse(self.router.is_paused())
+
+    def test_the_held_message_goes_to_the_leader_once(self):
+        self.assertEqual(self.pause(), [["cp"], ["cp"], ["lead"], []])
+        self.assertTrue(self.router.is_paused())
+
+    def test_only_the_leader_is_reached_while_paused(self):
+        self.pause()
+        self.assertEqual(self.router.get_targets("gpu", "@lead @cp stuck"), ["lead"])
+        self.assertTrue(self.router.is_paused())
+
+    def test_any_message_of_the_leader_resumes(self):
+        self.pause()
+        self.assertEqual(self.router.get_targets("lead", "carry on"), [])
+        self.assertEqual(self.router.get_targets("gpu", "@cp hi"), ["cp"])
+
+    def test_a_former_leader_counts_like_any_worker(self):
+        self.leader = None
+        self.assertEqual([self.router.get_targets("lead", "@cp hi") for _ in range(3)], [["cp"], ["cp"], []])
+
+
 if __name__ == "__main__":
     unittest.main()

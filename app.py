@@ -417,8 +417,8 @@ def _run_idle_checkins(now: float) -> list[str]:
     """Wake workers that have had nothing to do, so they ask the Leader for a task."""
     import mcp_bridge
     leader = cluster.get_leader() if cluster else None
-    # While the loop guard has paused the channel, a person decides what happens next.
-    if not leader or not idle_checkin or router.is_paused("general"):
+    # A paused channel does not matter: a check-in writes to the Leader, which the loop guard never holds back.
+    if not leader or not idle_checkin:
         return []
     agent_cfg = config.get("agents", {})
     states = {
@@ -499,6 +499,7 @@ def configure(cfg: dict, session_token: str = ""):
         default_mention=cfg.get("routing", {}).get("default", "none"),
         max_hops=max_hops,
         online_checker=lambda: set(registry.get_open_names()) if registry else set(),
+        leader=lambda: cluster.get_leader() if cluster else None,
     )
     agents = AgentTrigger(registry, data_dir=data_dir)
     if registry.keep_sessions:
@@ -872,8 +873,9 @@ async def _handle_new_message(msg: dict):
 
     # Check for slash commands — use stripped text (sans @mentions)
     if stripped == "/continue":
-        if sender in known_agents:
-            store.add("system", f"Loop guard: only humans can /continue. {sender} tried to self-resume.", channel=channel)
+        if sender in known_agents and sender != (cluster.get_leader() if cluster else None):
+            store.add("system", f"Loop guard: only the Leader and humans can /continue. {sender} tried to self-resume.",
+                      channel=channel)
             return
         router.continue_routing(channel)
         store.add("system", f"Routing resumed by {sender}.", channel=channel)
@@ -995,13 +997,17 @@ async def _handle_new_message(msg: dict):
         # Only emit the loop guard notice once per pause
         if not router.is_guard_emitted(channel):
             router.set_guard_emitted(channel)
+            leader = cluster.get_leader() if cluster else None
             store.add(
                 "system",
+                f"Loop guard: {router.max_hops} messages between workers without the Leader. {leader} decides; "
+                "any message from the Leader or a person resumes." if leader else
                 f"Loop guard: {router.max_hops} agent-to-agent hops reached. "
                 "Type /continue to resume.",
                 channel=channel
             )
-        return
+        if not targets:     # what is meant for the Leader still goes out
+            return
 
     # Build a readable message string for the wake prompt
     chat_msg = f"{sender}: {text}" if text else ""

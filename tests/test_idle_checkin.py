@@ -81,8 +81,8 @@ class ServerCheckinTests(unittest.TestCase):
         self.assertTrue(notes[0]["idle"])
         self.assertEqual(notes[0]["prompt"], checkin_prompt("claude"))
 
-    def test_a_paused_channel_or_no_leader_means_no_checkin(self):
-        self.assertEqual(self.run_checkins(paused=True)[0], [])
+    def test_no_leader_means_no_checkin_and_a_paused_channel_changes_nothing(self):
+        self.assertEqual(self.run_checkins(paused=True)[0], self.run_checkins()[0])
         self.assertEqual(self.run_checkins(leader=None)[0], [])
 
 
