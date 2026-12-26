@@ -3,14 +3,23 @@
 The log is only ever added to: a changed message is written again at the end, and
 the last line for a message wins. Removing or renaming replaces the whole file in
 one step, so a crash leaves either the old log or the new one, never half of one.
+
+One thread writes the log, in order. A call waits for its own write, but not for long: on a busy
+disk one write can take many seconds, and the server answers nobody while it waits.
 """
 
 import json
+import logging
 import os
 import time
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path, PureWindowsPath
+
+log = logging.getLogger(__name__)
+
+_WRITE_WAIT = 0.5  # seconds a call waits for the disk; a slower write goes on in its own thread
 
 # Agent disconnect lines are no longer written. The ones already in a saved
 # log stay on disk but are left out of every read, so they neither clutter the
@@ -36,6 +45,8 @@ class MessageStore:
         self._next_id: int = 0  # monotonically increasing, survives deletions
         self._todos: dict[int, str] = {}  # msg_id → "todo" | "done"
         self._lock = threading.Lock()
+        self._disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="message-log")  # ends its work before exit
+        self._incomplete = False  # a slow write failed after its call had returned: the next one writes everything
         self._callbacks: list = []  # called on each new message
         self._todo_callbacks: list = []  # called on todo changes
         self._delete_callbacks: list = []  # called on message deletion
@@ -141,18 +152,40 @@ class MessageStore:
 
     def _append(self, msg: dict):
         """Write one new or changed message at the end of the log. Caller holds the lock."""
+        if self._incomplete:
+            self._rewrite()
+        else:
+            self._write(self._append_line, json.dumps(msg, ensure_ascii=False) + "\n")
+
+    def _write(self, operation, text: str):
+        """Hand one write to the log's thread. Its error reaches the caller, or the next write if it comes too late."""
+        job = self._disk.submit(operation, text)
+        if wait([job], timeout=_WRITE_WAIT).done:
+            job.result()
+        else:
+            job.add_done_callback(self._late_write)
+
+    def _late_write(self, job):
+        if job.exception() is not None:
+            self._incomplete = True
+            log.error("Could not write the message log, trying again with the next message: %s", job.exception())
+
+    def _append_line(self, line: str):
         with open(self._path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            f.write(line)
             f.flush()
             os.fsync(f.fileno())
 
     def _rewrite(self):
         """Replace the whole log from memory, in one step. Caller holds the lock."""
+        self._incomplete = False
+        self._write(self._replace_log, "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in self._messages))
+
+    def _replace_log(self, text: str):
         target = os.path.realpath(self._path)
         tmp = target + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            for m in self._messages:
-                f.write(json.dumps(m, ensure_ascii=False) + "\n")
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         for attempt in range(20):

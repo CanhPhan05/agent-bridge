@@ -9,7 +9,7 @@ from unittest.mock import patch
 import app
 import wrapper
 from agents import AgentTrigger
-from test_unclear_tags import RoomTestCase
+from tests.test_unclear_tags import RoomTestCase
 
 
 class DirectCommandTests(RoomTestCase):

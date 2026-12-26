@@ -45,12 +45,34 @@ def _log_level() -> str:
     return name if name in ("debug", "info", "warning", "error", "critical") else "warning"
 
 
+def _log_in_background():
+    """Write log lines in a thread of their own: a log file on a busy disk would stop the server at every line."""
+    import atexit
+    import queue
+    from logging.handlers import QueueHandler, QueueListener
+    root = logging.getLogger()
+    lines = queue.SimpleQueue()
+    listener = QueueListener(lines, *root.handlers)
+    root.handlers[:] = [QueueHandler(lines)]
+    listener.start()
+    atexit.register(listener.stop)
+
+
+def _ignore_lost_connections(loop):
+    """A client that went away is nothing to report. On Windows asyncio logs a traceback for each one."""
+    def handle(loop, context):
+        if not (isinstance(context.get("exception"), ConnectionResetError) and "_call_connection_lost" in context.get("message", "")):
+            loop.default_exception_handler(context)
+    loop.set_exception_handler(handle)
+
+
 def main():
     logging.basicConfig(
         level=_log_level().upper(),
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    _log_in_background()
 
     # Parse flags for --help support; the actual env propagation happens via
     # the shared config_loader.apply_cli_overrides helper so run.py and the
@@ -168,6 +190,7 @@ def main():
     @app.on_event("startup")
     async def on_startup():
         set_event_loop(asyncio.get_running_loop())
+        _ignore_lost_connections(asyncio.get_running_loop())
         # Resume any sessions that were active before restart
         if session_engine:
             session_engine.resume_active_sessions()
