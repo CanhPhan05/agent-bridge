@@ -195,6 +195,10 @@ def main():
         if session_engine:
             session_engine.resume_active_sessions()
 
+    @app.on_event("shutdown")
+    async def on_shutdown():
+        store.close()
+
     # Run web server
     import uvicorn
     port = config.get("server", {}).get("port", 8300)

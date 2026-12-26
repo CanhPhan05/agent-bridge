@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 log = logging.getLogger(__name__)
 
 _WRITE_WAIT = 0.5  # seconds a call waits for the disk; a slower write goes on in its own thread
+_PLACE_AGAIN = 10  # seconds before a refused replacement of the whole log is tried again
 
 # Agent disconnect lines are no longer written. The ones already in a saved
 # log stay on disk but are left out of every read, so they neither clutter the
@@ -46,7 +47,10 @@ class MessageStore:
         self._todos: dict[int, str] = {}  # msg_id → "todo" | "done"
         self._lock = threading.Lock()
         self._disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="message-log")  # ends its work before exit
-        self._incomplete = False  # a slow write failed after its call had returned: the next one writes everything
+        # Used by the log's thread only:
+        self._owed: list[str] = []  # lines a failed write left out; they go first next time
+        self._unplaced: str | None = None  # a whole log that could not replace the file yet
+        self._place_after = 0.0  # when to try that again
         self._callbacks: list = []  # called on each new message
         self._todo_callbacks: list = []  # called on todo changes
         self._delete_callbacks: list = []  # called on message deletion
@@ -152,36 +156,69 @@ class MessageStore:
 
     def _append(self, msg: dict):
         """Write one new or changed message at the end of the log. Caller holds the lock."""
-        if self._incomplete:
-            self._rewrite()
-        else:
-            self._write(self._append_line, json.dumps(msg, ensure_ascii=False) + "\n")
+        self._write(self._append_line, json.dumps(msg, ensure_ascii=False) + "\n")
 
     def _write(self, operation, text: str):
-        """Hand one write to the log's thread. Its error reaches the caller, or the next write if it comes too late."""
-        job = self._disk.submit(operation, text)
+        """Hand one write to the log's thread. An error that comes in time reaches the caller."""
+        try:
+            job = self._disk.submit(operation, text)
+        except RuntimeError:  # closed: the server is stopping
+            operation(text)
+            return
         if wait([job], timeout=_WRITE_WAIT).done:
             job.result()
         else:
             job.add_done_callback(self._late_write)
 
-    def _late_write(self, job):
+    @staticmethod
+    def _late_write(job):
         if job.exception() is not None:
-            self._incomplete = True
             log.error("Could not write the message log, trying again with the next message: %s", job.exception())
 
+    def close(self):
+        """Finish every write. Call when the server stops."""
+        try:
+            self._disk.submit(self._settle).result()
+        except (OSError, RuntimeError) as exc:
+            log.error("The message log is not complete: %s", exc)
+        self._disk.shutdown()
+
+    def _settle(self):
+        self._place_after = 0.0
+        self._append_line("")
+
     def _append_line(self, line: str):
+        if self._unplaced is not None:
+            self._unplaced += line  # the lines still owed are in it, unless they were deleted since
+        text = "".join(self._owed) + line
+        if text:
+            # A failed write may have left half a line: a line break in front keeps the next one readable.
+            start = "\n" if self._owed else ""
+            self._owed = [text]
+            self._append_text(start + text)
+            self._owed = []
+        if self._unplaced is not None and time.monotonic() >= self._place_after:
+            try:
+                self._replace_log(self._unplaced)
+            except OSError as exc:
+                log.error("Could not tidy the message log, trying again later: %s", exc)
+
+    def _append_text(self, text: str):
         with open(self._path, "a", encoding="utf-8") as f:
-            f.write(line)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
 
     def _rewrite(self):
         """Replace the whole log from memory, in one step. Caller holds the lock."""
-        self._incomplete = False
         self._write(self._replace_log, "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in self._messages))
 
     def _replace_log(self, text: str):
+        self._unplaced, self._place_after = text, time.monotonic() + _PLACE_AGAIN
+        self._place(text)
+        self._unplaced, self._owed = None, []
+
+    def _place(self, text: str):
         target = os.path.realpath(self._path)
         tmp = target + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
