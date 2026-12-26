@@ -2571,6 +2571,9 @@ async def release_agent(request: Request):
         return JSONResponse({"error": "name of a worker is required"}, status_code=400)
     if name == leader and auth_inst:
         return JSONResponse({"error": "the Leader cannot release itself: a person chooses another Leader first"}, status_code=400)
+    if not registry.is_registered(name) and cluster and cluster.get_node(name):
+        cluster.remove_node(name, clear_leader=True)    # only its entry in the panel was left
+        return JSONResponse({"ok": True})
     return _remove_agent(name)
 
 

@@ -265,6 +265,8 @@ class HubTests(unittest.TestCase):
             self.assertEqual(release(leader["token"], name(target)), 200)
             self.assertEqual(self.beat(host, target).status_code, 410)          # 409 would make its wrapper join again
         self.assertEqual(self.beat("100.70.2.2", other).json()["name"], name(other))
+        app.cluster.register_node("codex-old", machine="gone")
+        self.assertEqual((release(leader["token"], "codex-old"), release(leader["token"], "codex-old")), (200, 404))
         self.assertEqual(release("", leader["name"], X_Session_Token="human"), 200)
         self.assertIsNone(app.cluster.get_leader())
 
